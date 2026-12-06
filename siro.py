@@ -48,6 +48,9 @@ KICK_KEYWORDS = (
     "user_deactivated",
     "logged out",
     "log out",
+    "revoke",
+    "unauthorized",
+    "invalid session",
 )
 
 app = Flask(__name__)
@@ -92,6 +95,13 @@ def handle_options(subpath):
 
 def now_str():
     return datetime.now().strftime("%H:%M:%S")
+
+
+def bump_event(notice=""):
+    global event_seq
+    event_seq += 1
+    if notice:
+        state["event_notice"] = notice
 
 
 def push_server_log(level, msg):
@@ -227,9 +237,11 @@ def save_sessions():
                     "phone": a.get("phone", ""),
                     "name": a.get("name", ""),
                     "session": a.get("session", ""),
+                    "kicked": bool(a.get("kicked")),
+                    "kick_reason": str(a.get("kick_reason") or ""),
                 }
                 for a in accounts
-                if a.get("session")
+                if a.get("key") and (a.get("session") or a.get("kicked"))
             ],
         },
     )
@@ -247,14 +259,16 @@ def load_sessions():
             sess = str(item.get("session") or "").strip()
             phone = str(item.get("phone") or "").strip()
             key = norm_acc_key(item.get("key") or phone)
-            if key and sess:
+            kicked = bool(item.get("kicked")) and not sess
+            if key and (sess or kicked):
                 out.append({
                     "key": key,
                     "phone": phone or key,
                     "name": str(item.get("name") or phone or key),
                     "session": sess,
                     "connected": False,
-                    "kicked": False,
+                    "kicked": kicked,
+                    "kick_reason": str(item.get("kick_reason") or ("سشن منقضی یا از نشست‌ها قطع شد" if kicked else "")),
                 })
     if not active_acc_key and out:
         active_acc_key = out[0]["key"]
@@ -408,7 +422,7 @@ def extract_msg_text(obj):
     return ""
 
 
-async def maybe_await(res, timeout=12):
+async def maybe_await(res, timeout=10):
     if asyncio.iscoroutine(res):
         return await asyncio.wait_for(res, timeout=timeout)
     return res
@@ -419,19 +433,26 @@ def is_kicked_error(err):
     return any(k in txt for k in KICK_KEYWORDS)
 
 
-def mark_account_kicked(acc_key, reason="اکانت از سشن خارج شد."):
+def mark_account_kicked(acc_key, reason="سشن منقضی شد یا از نشست‌های فعال قطع شد."):
+    acc_label = acc_key
+    acc_phone = acc_key
     for a in accounts:
         if a.get("key") == acc_key:
+            acc_label = a.get("name") or a.get("phone") or acc_key
+            acc_phone = a.get("phone") or acc_key
             a["connected"] = False
             a["kicked"] = True
+            a["kick_reason"] = reason
             a["session"] = ""
     clients_by_acc.pop(acc_key, None)
     save_sessions()
-    push_server_log("AUTH", f"اکانت {acc_key} از سشن خارج شد: {reason}")
+    notice = f"اکانت {acc_label} ({acc_phone}) از اکانت پرت شد بیرون: {reason} — دوباره وارد شوید."
+    push_server_log("KICK", notice)
+    bump_event(notice)
     if acc_key == active_acc_key:
         state["soroush_connected"] = False
         state["kicked_out"] = True
-        state["auth_msg"] = f"خروج از اکانت: {reason}"
+        state["auth_msg"] = notice
 
 
 def is_acc_ready(acc_key):
@@ -511,23 +532,26 @@ async def connect_single_account(acc_obj, force_new=False):
             try:
                 c = SoroushClient(StringSession(sess)) if sess else SoroushClient(StringSession())
                 t0 = time.perf_counter()
-                await maybe_await(c.connect(), timeout=14)
+                await maybe_await(c.connect(), timeout=10)
                 if sess and hasattr(c, "get_me"):
-                    me = await maybe_await(c.get_me(), timeout=9)
-                    if me is None and attempt == 0:
-                        await asyncio.sleep(0.4)
-                        continue
+                    me = await maybe_await(c.get_me(), timeout=8)
+                    if me is None:
+                        mark_account_kicked(acc_key, "نشست فعال معتبر نیست یا از حساب خارج شده است.")
+                        return False
                     fname = getattr(me, "first_name", None) or ""
                     lname = getattr(me, "last_name", None) or ""
                     acc_obj["name"] = f"{fname} {lname}".strip() or acc_obj.get("name") or acc_obj.get("phone") or acc_key
 
                 acc_obj["connected"] = True
                 acc_obj["kicked"] = False
+                acc_obj["kick_reason"] = ""
                 clients_by_acc[acc_key] = {"client": c, "ready": bool(sess)}
                 if acc_key == active_acc_key:
                     state["ping"] = f"{int((time.perf_counter() - t0) * 1000)} ms"
                     state["kicked_out"] = False
                     state["soroush_connected"] = bool(sess)
+                    if sess:
+                        state["auth_msg"] = f"اکانت {acc_obj.get('name') or acc_key} متصل است."
                 if sess:
                     save_sessions()
                     push_server_log("CONN", f"اتصال پایدار {acc_obj.get('name') or acc_key} برقرار شد")
@@ -540,7 +564,7 @@ async def connect_single_account(acc_obj, force_new=False):
                     return False
                 await reset_acc_client(acc_key)
                 if attempt == 0:
-                    await asyncio.sleep(0.6)
+                    await asyncio.sleep(0.5)
                     continue
                 return False
         return False
@@ -557,7 +581,9 @@ async def ensure_accounts_connected(force_health=False):
             c = get_acc_client(k)
             if c and hasattr(c, "get_me"):
                 try:
-                    await maybe_await(c.get_me(), timeout=8)
+                    me = await maybe_await(c.get_me(), timeout=7)
+                    if me is None:
+                        mark_account_kicked(k, "نشست در سروش بسته شد.")
                 except Exception as e:
                     if is_kicked_error(e):
                         mark_account_kicked(k, str(e)[:80])
@@ -576,7 +602,7 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
     c = get_acc_client(target_key)
     if c and hasattr(c, "get_dialogs"):
         try:
-            dlgs = await maybe_await(c.get_dialogs(limit=150), timeout=10)
+            dlgs = await maybe_await(c.get_dialogs(limit=150), timeout=9)
             items = []
             seen = set()
             for d in list(dlgs or []):
@@ -605,28 +631,42 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
 async def do_send_code(phone):
     global active_acc_key
     phone = str(phone or "").strip()
+    if not phone:
+        state["auth_msg"] = "شماره تلفن را وارد کنید."
+        return
+
     acc_key = norm_acc_key(phone) or f"acc_{len(accounts)+1}"
     active_acc_key = acc_key
     state["phone"] = phone
     state["kicked_out"] = False
     state["auth_msg"] = f"در حال ارسال کد برای {phone}..."
-    push_server_log("AUTH", f"ارسال کد برای {phone}")
+    push_server_log("AUTH", f"درخواست ارسال کد برای {phone}")
 
     acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
     if not acc_obj:
-        accounts.append({"key": acc_key, "phone": phone, "name": phone, "session": "", "connected": False, "kicked": False})
+        accounts.append({
+            "key": acc_key,
+            "phone": phone,
+            "name": phone,
+            "session": "",
+            "connected": False,
+            "kicked": False,
+            "kick_reason": "",
+        })
     else:
         acc_obj["phone"] = phone
         acc_obj["kicked"] = False
+        acc_obj["kick_reason"] = ""
 
     try:
         await reset_acc_client(acc_key)
         c = SoroushClient(StringSession())
         clients_by_acc[acc_key] = {"client": c, "ready": False}
-        await maybe_await(c.connect(), timeout=14)
+        await maybe_await(c.connect(), timeout=10)
 
         res = None
         sent = False
+        last_err = None
         for fn in (
             lambda: c.send_code_request(phone) if hasattr(c, "send_code_request") else None,
             lambda: c.send_code(phone) if hasattr(c, "send_code") else None,
@@ -635,38 +675,52 @@ async def do_send_code(phone):
             coro = fn()
             if coro is not None:
                 try:
-                    res = await maybe_await(coro, timeout=14)
+                    res = await maybe_await(coro, timeout=10)
                     sent = True
                     break
-                except TypeError:
+                except TypeError as te:
+                    last_err = te
                     continue
+                except Exception as ex:
+                    last_err = ex
+                    continue
+
         if not sent:
-            raise RuntimeError("متد ارسال کد در splusthon یافت نشد.")
+            raise RuntimeError(str(last_err) if last_err else "ارسال کد ناموفق بود یا پاسخ دریافت نشد.")
 
         code_hash = getattr(res, "phone_code_hash", None) or (res.get("phone_code_hash") if isinstance(res, dict) else None)
-        pending_auth_by_acc[acc_key] = {"phone": phone, "phone_code_hash": code_hash}
-        state["auth_msg"] = f"کد برای {phone} ارسال شد؛ کد را وارد کنید."
-        push_server_log("AUTH", f"کد برای {phone} ارسال شد")
+        pending_auth_by_acc[acc_key] = {"phone": phone, "phone_code_hash": code_hash, "ts": time.time()}
+        state["auth_msg"] = f"کد تایید برای {phone} ارسال شد؛ کد را وارد کنید."
+        push_server_log("AUTH", f"کد تایید برای {phone} ارسال شد")
+    except asyncio.TimeoutError:
+        pending_auth_by_acc.pop(acc_key, None)
+        state["auth_msg"] = f"تایم‌اوت در ارسال کد برای {phone}؛ دوباره تلاش کنید."
+        push_server_log("ERR", f"تایم‌اوت ارسال کد برای {phone}")
     except Exception as e:
-        state["auth_msg"] = f"خطا در ارسال کد: {e}"
+        pending_auth_by_acc.pop(acc_key, None)
+        state["auth_msg"] = f"خطا در ارسال کد برای {phone}: {str(e)[:90]}"
         push_server_log("ERR", f"ارسال کد {phone}: {e}")
 
 
 async def do_verify_code(code):
     global active_acc_key
     code = str(code or "").strip()
+    if not code:
+        state["auth_msg"] = "کد تایید را وارد کنید."
+        return
+
     acc_key = active_acc_key or norm_acc_key(state.get("phone"))
     pend = pending_auth_by_acc.get(acc_key) or {}
-    phone = pend.get("phone") or state.get("phone", "").strip()
+    phone = (pend.get("phone") or state.get("phone") or "").strip()
     code_hash = pend.get("phone_code_hash")
-    state["auth_msg"] = "در حال تایید کد..."
+    state["auth_msg"] = f"در حال تایید کد برای {phone}..."
 
     try:
         c = get_acc_client(acc_key)
         if not c:
             c = SoroushClient(StringSession())
             clients_by_acc[acc_key] = {"client": c, "ready": False}
-            await maybe_await(c.connect(), timeout=14)
+            await maybe_await(c.connect(), timeout=10)
 
         calls = []
         if code_hash:
@@ -678,14 +732,28 @@ async def do_verify_code(code):
             lambda: c.sign_in(phone=phone, code=code),
             lambda: c.sign_in(phone, code),
         ])
+
+        signed_in = False
+        last_err = None
         for fn in calls:
             try:
-                await maybe_await(fn(), timeout=14)
+                await maybe_await(fn(), timeout=10)
+                signed_in = True
                 break
-            except TypeError:
+            except TypeError as te:
+                last_err = te
                 continue
+            except Exception as ex:
+                last_err = ex
+                break
+
+        if not signed_in:
+            raise RuntimeError(str(last_err) if last_err else "کد واردشده تایید نشد.")
 
         sess = c.session.save() if getattr(c, "session", None) else ""
+        if not sess:
+            raise RuntimeError("سشن معتبر ساخته نشد.")
+
         clients_by_acc[acc_key] = {"client": c, "ready": True}
         pending_auth_by_acc.pop(acc_key, None)
 
@@ -705,17 +773,18 @@ async def do_verify_code(code):
                 a["session"] = sess
                 a["connected"] = True
                 a["kicked"] = False
+                a["kick_reason"] = ""
                 break
 
         active_acc_key = acc_key
         save_sessions()
         state["kicked_out"] = False
         state["soroush_connected"] = True
-        state["auth_msg"] = f"اکانت {name} متصل شد."
+        state["auth_msg"] = f"اکانت {name} ({phone}) با موفقیت متصل شد."
         push_server_log("AUTH", f"اکانت {name} ({phone}) وارد شد")
         await refresh_groups(acc_key, force_alive=False)
     except Exception as e:
-        state["auth_msg"] = f"خطا در تایید کد: {e}"
+        state["auth_msg"] = f"خطا در تایید کد: {str(e)[:90]}"
         push_server_log("ERR", f"تایید کد {phone}: {e}")
 
 
@@ -788,6 +857,9 @@ async def execute_job_step(job, raw_target, text_payload):
 
     async with lock:
         acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+        if acc_obj and acc_obj.get("kicked"):
+            raise RuntimeError("اکانت از سشن خارج شده است؛ دوباره وارد شوید.")
+
         c = get_acc_client(acc_key)
         if not is_acc_ready(acc_key) or c is None:
             if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
@@ -911,12 +983,18 @@ async def run_job_worker(job):
             await asyncio.sleep(min(0.05, next_due - now_m))
             continue
 
-        # دقیقاً سر هر delay_sec یک گام اجرا می‌شود؛ در صورت خطا هم فقط به اندازه‌ی delay_sec بعدی زمان می‌دهیم تا ریتم حفظ شود
         next_due = max(time.monotonic() + delay_sec, next_due + delay_sec)
 
         acc_key = job.get("acc_key") or resolve_acc_key("")
+        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+        if acc_obj and acc_obj.get("kicked"):
+            job["running"] = False
+            job["heal_state"] = "logged_out"
+            job["last_error"] = "از اکانت پرت شد بیرون؛ نیاز به ورود مجدد"
+            save_jobs()
+            continue
+
         if not is_acc_ready(acc_key):
-            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
             if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
                 await connect_single_account(acc_obj)
             if not is_acc_ready(acc_key):
@@ -965,7 +1043,7 @@ async def supervisor():
     active_tasks = {}
     tick = 0
     try:
-        await ensure_accounts_connected(force_health=False)
+        await ensure_accounts_connected(force_health=True)
     except Exception:
         pass
 
@@ -980,7 +1058,7 @@ async def supervisor():
                     active_tasks[j["id"]] = asyncio.create_task(run_job_worker(j))
 
             tick += 1
-            if tick % 120 == 0:  # هر ~30 ثانیه بررسی سلامت اتصال
+            if tick % 80 == 0:  # هر ~20 ثانیه بررسی سلامت اتصال و نشست‌های فعال
                 await ensure_accounts_connected(force_health=True)
             if tick % 200 == 0:
                 save_sessions()
@@ -1014,6 +1092,8 @@ def health():
 def api_send_phone():
     phone = (request.args.get("phone") or "").strip()
     if phone:
+        state["phone"] = phone
+        state["kicked_out"] = False
         state["auth_msg"] = f"در حال ارسال کد برای {phone}..."
         schedule_bg(do_send_code(phone))
     return jsonify({"ok": True, "auth_msg": state["auth_msg"], "active_acc_key": active_acc_key, "event_seq": event_seq})
@@ -1038,10 +1118,13 @@ def api_switch_account():
             state["phone"] = a.get("phone", "")
             state["kicked_out"] = bool(a.get("kicked"))
             state["soroush_connected"] = is_acc_ready(key)
-            state["auth_msg"] = f"اکانت فعال: {a.get('name') or a.get('phone')}"
+            if a.get("kicked"):
+                state["auth_msg"] = f"اکانت {a.get('name') or a.get('phone')} از اکانت پرت شد بیرون؛ دوباره وارد شوید."
+            else:
+                state["auth_msg"] = f"اکانت فعال: {a.get('name') or a.get('phone')}"
             push_server_log("ACC", f"تغییر اکانت به {a.get('name') or a.get('phone')}")
             save_sessions()
-            if not groups_by_acc.get(key):
+            if not groups_by_acc.get(key) and not a.get("kicked"):
                 schedule_bg(refresh_groups(key))
             return jsonify({"ok": True, "active_acc_key": active_acc_key, "groups": groups_by_acc.get(key, []), "event_seq": event_seq})
     return jsonify({"ok": False, "msg": "اکانت پیدا نشد."})
@@ -1063,6 +1146,8 @@ def api_del_account():
     active_acc_key = accounts[0]["key"] if accounts else ""
     save_sessions()
     state["soroush_connected"] = is_acc_ready(active_acc_key) if active_acc_key else False
+    if not accounts:
+        state["auth_msg"] = "آماده ورود شماره"
     return jsonify({"ok": True, "active_acc_key": active_acc_key, "event_seq": event_seq})
 
 
@@ -1106,8 +1191,11 @@ def api_fetch_msg():
 def api_add_job():
     global job_seq
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
+    acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+    if acc_obj and acc_obj.get("kicked"):
+        return jsonify({"ok": False, "msg": "اکانت از سشن خارج شده است؛ دوباره وارد شوید."})
+
     if not is_acc_ready(acc_key):
-        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
         if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
             schedule_bg(connect_single_account(acc_obj))
         return jsonify({"ok": False, "msg": "اکانت متصل نیست؛ کمی صبر کن و دوباره بزن."})
@@ -1219,7 +1307,10 @@ def api_state():
     cur_kicked = bool(cur_acc.get("kicked")) if cur_acc else False
     cur_groups = groups_by_acc.get(cur_key, [])
 
-    if cur_key and not cur_ready and not cur_kicked:
+    if cur_kicked and state["auth_msg"].startswith("در حال ارسال کد"):
+        state["auth_msg"] = f"اکانت {cur_acc.get('name') or cur_acc.get('phone')} از اکانت پرت شد بیرون؛ دوباره وارد شوید."
+
+    if cur_key and not cur_ready and not cur_kicked and cur_acc.get("session"):
         schedule_bg(ensure_accounts_connected(force_health=False))
     if cur_key and not cur_groups and cur_ready:
         schedule_bg(refresh_groups(cur_key, force_alive=False))
@@ -1231,6 +1322,7 @@ def api_state():
             "phone": a["phone"],
             "connected": is_acc_ready(a["key"]),
             "kicked": bool(a.get("kicked")),
+            "kick_reason": str(a.get("kick_reason") or ""),
             "active": a["key"] == cur_key,
         }
         for a in accounts
@@ -1266,6 +1358,14 @@ g_cache = _read_json(GROUPS_CACHE_FILE, {})
 if isinstance(g_cache, dict):
     groups_by_acc.update(g_cache)
 jobs[:] = load_jobs()
+
+if accounts:
+    act0 = get_active_account()
+    if act0 and act0.get("kicked"):
+        state["kicked_out"] = True
+        state["phone"] = act0.get("phone", "")
+        state["auth_msg"] = f"اکانت {act0.get('name') or act0.get('phone')} از اکانت پرت شد بیرون؛ دوباره وارد شوید."
+
 push_server_log("SYS", f"سرور آماده | اکانت: {len(accounts)} | تسک: {len(jobs)}")
 
 Thread(target=start_bot_thread, daemon=True).start()
