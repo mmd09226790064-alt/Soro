@@ -1,1411 +1,609 @@
-import asyncio
-import json
-import os
-import re
-import time
-from collections import deque
-from datetime import datetime
-from threading import Thread
-from urllib.parse import urlparse
+cd ~/render-panel-app && mkdir -p app/src/main/assets app/src/main/res/mipmap-mdpi app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xxxhdpi
 
-from flask import Flask, jsonify, make_response, request
-from splusthon import SoroushClient
-from splusthon.sessions import StringSession
+LATEST_IMG=$(find /sdcard/DCIM /sdcard/Pictures /sdcard/Download -maxdepth 3 -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" \) 2>/dev/null | xargs ls -t 2>/dev/null | head -n 1)
 
-PORT = int(os.environ.get("PORT", 8080))
+if [ -n "$LATEST_IMG" ]; then
+  rm -f app/src/main/res/mipmap-*/ic_launcher*
+  rm -rf app/src/main/res/mipmap-anydpi-v26
 
-
-def _resolve_state_dir():
-    preferred = (os.environ.get("SOROUSH_STATE_DIR") or os.environ.get("FONEX_STATE_DIR") or "").strip()
-    for d in (preferred, "/tmp/soroush_state", "."):
-        if not d:
-            continue
-        try:
-            os.makedirs(d, exist_ok=True)
-            test_file = os.path.join(d, ".write_test")
-            with open(test_file, "w", encoding="utf-8") as f:
-                f.write("ok")
-            os.remove(test_file)
-            return d
-        except Exception:
-            continue
-    return "."
-
-
-STATE_DIR = _resolve_state_dir()
-SESSIONS_FILE = os.path.join(STATE_DIR, "soroush_sessions.json")
-JOBS_FILE = os.path.join(STATE_DIR, "soroush_jobs.json")
-GROUPS_CACHE_FILE = os.path.join(STATE_DIR, "soroush_groups_cache.json")
-
-MAX_TARGETS_PER_JOB = 10
-SERVER_LOG_LIMIT = 250
-
-KICK_KEYWORDS = (
-    "session_revoked",
-    "auth_key_unregistered",
-    "session expired",
-    "session_expired",
-    "user_deactivated",
-    "logged out",
-    "log out",
-)
-
-app = Flask(__name__)
-
-accounts = []
-active_acc_key = ""
-groups_by_acc = {}
-jobs = []
-clients_by_acc = {}
-pending_auth_by_acc = {}
-conn_locks = {}
-send_locks = {}
-
-server_logs = deque(maxlen=SERVER_LOG_LIMIT)
-job_seq = 100
-event_seq = 1
-bot_loop = None
-
-state = {
-    "ping": "12 ms",
-    "auth_msg": "آماده ورود شماره",
-    "phone": "",
-    "soroush_connected": False,
-    "kicked_out": False,
-    "event_notice": "",
+  python3 -c '
+import os, sys, shutil
+src = sys.argv[1]
+sizes = {
+    "mipmap-mdpi": 48,
+    "mipmap-hdpi": 72,
+    "mipmap-xhdpi": 96,
+    "mipmap-xxhdpi": 144,
+    "mipmap-xxxhdpi": 192,
 }
-
-
-@app.after_request
-def add_cors(resp):
-    resp.headers["Access-Control-Allow-Origin"] = "*"
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@app.route("/<path:subpath>", methods=["OPTIONS"])
-def handle_options(subpath):
-    return make_response("", 204)
-
-
-def now_str():
-    return datetime.now().strftime("%H:%M:%S")
-
-
-def push_server_log(level, msg):
-    server_logs.append(f"[{now_str()}] [{level}] {msg}")
-
-
-def add_job_log(job, text):
-    logs = job.get("logs")
-    if not isinstance(logs, list):
-        logs = []
-    line = f"[{now_str()}] {text}"
-    logs.append(line)
-    job["logs"] = logs[-25:]
-    push_server_log("JOB#" + str(job.get("id", "")), text)
-
-
-def get_conn_lock(acc_key):
-    if acc_key not in conn_locks:
-        conn_locks[acc_key] = asyncio.Lock()
-    return conn_locks[acc_key]
-
-
-def get_send_lock(acc_key):
-    if acc_key not in send_locks:
-        send_locks[acc_key] = asyncio.Lock()
-    return send_locks[acc_key]
-
-
-def norm_acc_key(val):
-    s = str(val or "").strip().replace("\u200f", "").replace("\u200e", "")
-    return re.sub(r"[^\d+A-Za-z_-]", "", s)
-
-
-def normalize_phone(raw_phone):
-    s = str(raw_phone or "").strip().replace("\u200f", "").replace("\u200e", "")
-    s = re.sub(r"[\s\-]+", "", s)
-    if not s:
-        return ""
-    if s.startswith("00"):
-        s = "+" + s[2:]
-    elif s.startswith("09") and len(s) == 11:
-        s = "+98" + s[1:]
-    elif not s.startswith("+") and re.fullmatch(r"\d{6,16}", s):
-        s = "+" + s
-    return s
-
-
-def get_active_account():
-    global active_acc_key
-    if active_acc_key:
-        for a in accounts:
-            if a.get("key") == active_acc_key:
-                return a
-    if accounts:
-        active_acc_key = accounts[0]["key"]
-        return accounts[0]
-    return None
-
-
-def resolve_acc_key(raw_key=""):
-    k = norm_acc_key(raw_key)
-    if k:
-        for a in accounts:
-            if a.get("key") == k or norm_acc_key(a.get("phone")) == k:
-                return a["key"]
-        return k
-    act = get_active_account()
-    return act["key"] if act else "default"
-
-
-def get_acc_label(acc_key):
-    for a in accounts:
-        if a.get("key") == acc_key:
-            return a.get("name") or a.get("phone") or acc_key
-    return acc_key or "اکانت"
-
-
-def parse_multi_texts(raw_val):
-    if isinstance(raw_val, list):
-        return [str(x).strip() for x in raw_val if str(x).strip()]
-    s = str(raw_val or "").strip()
-    if not s:
-        return []
-    if s.startswith("["):
-        try:
-            arr = json.loads(s)
-            if isinstance(arr, list):
-                return [str(x).strip() for x in arr if str(x).strip()]
-        except Exception:
-            pass
-    parts = [p.strip() for p in re.split(r"\n?\|\|\|\n?", s) if p.strip()]
-    return parts if parts else [s]
-
-
-def parse_delay_seconds(raw_sec, raw_ms=None):
-    if raw_sec is not None and str(raw_sec).strip() != "":
-        try:
-            val = float(str(raw_sec).strip())
-            if val > 0:
-                return max(0.05, min(3600.0, val))
-        except Exception:
-            pass
-    if raw_ms is not None and str(raw_ms).strip() != "":
-        try:
-            ms_val = float(str(raw_ms).strip())
-            if ms_val > 0:
-                return max(0.05, min(3600.0, ms_val / 1000.0))
-        except Exception:
-            pass
-    return 2.0
-
-
-def _write_json(path, data):
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
-
-
-def _read_json(path, default):
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                parsed = json.load(f)
-                if parsed is not None:
-                    return parsed
-        except Exception:
-            pass
-    return default
-
-
-def save_sessions():
-    _write_json(
-        SESSIONS_FILE,
-        {
-            "active_acc_key": active_acc_key,
-            "accounts": [
-                {
-                    "key": a.get("key", ""),
-                    "phone": a.get("phone", ""),
-                    "name": a.get("name", ""),
-                    "session": a.get("session", ""),
-                }
-                for a in accounts
-                if a.get("session")
-            ],
-        },
-    )
-
-
-def load_sessions():
-    global active_acc_key
-    out = []
-    data = _read_json(SESSIONS_FILE, {})
-    if isinstance(data, dict):
-        active_acc_key = norm_acc_key(data.get("active_acc_key") or "")
-        for item in data.get("accounts") or []:
-            if not isinstance(item, dict):
-                continue
-            sess = str(item.get("session") or "").strip()
-            phone = str(item.get("phone") or "").strip()
-            key = norm_acc_key(item.get("key") or phone)
-            if key and sess:
-                out.append({
-                    "key": key,
-                    "phone": phone or key,
-                    "name": str(item.get("name") or phone or key),
-                    "session": sess,
-                    "connected": False,
-                    "kicked": False,
-                })
-    if not active_acc_key and out:
-        active_acc_key = out[0]["key"]
-    return out
-
-
-def save_jobs():
-    _write_json(JOBS_FILE, jobs)
-
-
-def load_jobs():
-    global job_seq
-    cleaned = []
-    max_num = 100
-    default_key = resolve_acc_key("")
-    now_m = time.monotonic()
-    arr = _read_json(JOBS_FILE, [])
-    if isinstance(arr, list):
-        for j in arr:
-            if not isinstance(j, dict):
-                continue
-            jid_str = str(j.get("id") or "").strip()
-            if jid_str.isdigit() and int(jid_str) > max_num:
-                max_num = int(jid_str)
-            mode = j.get("mode") if j.get("mode") in ("spam", "forward", "reply") else "spam"
-            j["mode"] = mode
-            j["acc_key"] = norm_acc_key(j.get("acc_key") or "") or default_key
-            j["targets"] = (j.get("targets") or [])[:MAX_TARGETS_PER_JOB]
-            texts = parse_multi_texts(j.get("texts") or j.get("payload") or "")
-            j["texts"] = texts
-            j["payload"] = texts[0] if texts else str(j.get("payload") or "")
-            j.setdefault("text_idx", 0)
-            j.setdefault("t_idx", 0)
-
-            delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
-            j["delay_sec"] = delay_sec
-            j["speed_ms"] = int(round(delay_sec * 1000))
-
-            max_c = max(0, int(j.get("max_count") or 0))
-            ok_c = max(0, int(j.get("ok") or 0))
-            j["max_count"] = max_c
-            j["ok"] = ok_c
-            j["fail"] = max(0, int(j.get("fail") or 0))
-            j["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
-            j["_last_ok_mono"] = now_m
-            j.setdefault("heal_state", f"هر {delay_sec:g} ثانیه" if j.get("running") else "paused")
-            j.setdefault("last_error", "")
-            j.setdefault("logs", [])
-            cleaned.append(j)
-    job_seq = max(max_num, 100 + len(cleaned))
-    return cleaned
-
-
-def normalize_numeric_id(raw_num):
-    s = str(raw_num or "").strip().replace("\u200f", "").replace("\u200e", "")
-    if s.endswith("-") and s[:-1].isdigit():
-        s = "-" + s[:-1]
-    digits = s.lstrip("-")
-    if not digits.isdigit():
-        return s
-    if digits.startswith("100") and len(digits) > 5:
-        return f"-100{digits[3:]}"
-    return f"-100{digits}" if s.startswith("-") else digits
-
-
-def clean_target(raw):
-    if isinstance(raw, (list, tuple, dict)):
-        raw = raw[0] if isinstance(raw, (list, tuple)) and raw else ""
-    s = str(raw or "").strip().replace("\u200f", "").replace("\u200e", "")
-    if not s:
-        return ""
-    if s.endswith("-") and s[:-1].isdigit():
-        s = "-" + s[:-1]
-    if "splus.ir" in s or s.startswith("http://") or s.startswith("https://"):
-        url = s if s.startswith("http") else "https://" + s
-        try:
-            parts = [p for p in urlparse(url).path.split("/") if p]
-            if parts:
-                if parts[0] == "c" and len(parts) >= 2:
-                    return normalize_numeric_id(parts[1].strip())
-                if len(parts) >= 2 and parts[-1].isdigit():
-                    return parts[-2].strip()
-                return parts[0].strip()
-        except Exception:
-            pass
-    m = re.search(r"(?:https?://)?(?:www\.)?splus\.ir/([^/\s?#]+)", s)
-    if m:
-        return m.group(1).strip()
-    if s.startswith("@"):
-        return s[1:].strip()
-    if s.lstrip("-").isdigit():
-        return normalize_numeric_id(s)
-    return s
-
-
-def parse_splus_link(link_raw):
-    s = str(link_raw or "").strip().replace("\u200f", "").replace("\u200e", "")
-    m_c = re.search(r"(?:https?://)?(?:www\.)?splus\.ir/c/([^/\s?#]+)/(\d+)", s)
-    if m_c:
-        return normalize_numeric_id(m_c.group(1).strip()), int(m_c.group(2)), s
-    m_any = re.search(r"(?:https?://)?(?:www\.)?splus\.ir/([^/\s?#]+)/(\d+)", s)
-    if m_any:
-        return m_any.group(1).lstrip("@").strip(), int(m_any.group(2)), s
-    if s:
-        url = s if s.startswith("http") else "https://" + s
-        parts = [p for p in urlparse(url).path.split("/") if p]
-        if len(parts) >= 2 and parts[-1].isdigit():
-            return parts[-2].lstrip("@").strip(), int(parts[-1]), s
-        if s.isdigit():
-            return "unknown_chat", int(s), s
-    return "unknown_chat", 1, s
-
-
-def peer_candidates(raw):
-    base = clean_target(raw)
-    if not base:
-        return []
-    out = []
-    if base.lstrip("-").isdigit():
-        digits = base.lstrip("-")
-        core = digits[3:] if (digits.startswith("100") and len(digits) > 5) else digits
-        for cand_s in (base, f"-100{core}", f"-{core}", core, f"-100{digits}", f"-{digits}", digits):
-            if cand_s.lstrip("-").isdigit():
-                val = int(cand_s)
-                if val not in out:
-                    out.append(val)
-    else:
-        out.append(base)
-    return out
-
-
-def extract_msg_text(obj):
-    if obj is None:
-        return ""
-    if isinstance(obj, str):
-        return obj.strip()
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            t = extract_msg_text(item)
-            if t:
-                return t
-        return ""
-    for attr in ("text", "message", "caption", "body", "content", "raw_text"):
-        val = getattr(obj, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for inner in ("message_obj", "msg", "media"):
-        sub = getattr(obj, inner, None)
-        if sub is not None and sub is not obj and not isinstance(sub, list):
-            t = extract_msg_text(sub)
-            if t:
-                return t
-    return ""
-
-
-async def maybe_await(res, timeout=12):
-    if asyncio.iscoroutine(res) or asyncio.isfuture(res):
-        return await asyncio.wait_for(res, timeout=timeout)
-    return res
-
-
-def is_kicked_error(err):
-    txt = str(err or "").lower()
-    return any(k in txt for k in KICK_KEYWORDS)
-
-
-def mark_account_kicked(acc_key, reason="اکانت از سشن خارج شد."):
-    for a in accounts:
-        if a.get("key") == acc_key:
-            a["connected"] = False
-            a["kicked"] = True
-            a["session"] = ""
-    clients_by_acc.pop(acc_key, None)
-    save_sessions()
-    push_server_log("AUTH", f"اکانت {acc_key} از سشن خارج شد: {reason}")
-    if acc_key == active_acc_key:
-        state["soroush_connected"] = False
-        state["kicked_out"] = True
-        state["auth_msg"] = f"خروج از اکانت: {reason}"
-
-
-def is_acc_ready(acc_key):
-    info = clients_by_acc.get(acc_key)
-    if not info or not info.get("ready") or info.get("client") is None:
-        return False
-    for a in accounts:
-        if a.get("key") == acc_key and (a.get("kicked") or not (a.get("session") or "").strip()):
-            return False
-    return True
-
-
-def get_acc_client(acc_key):
-    info = clients_by_acc.get(acc_key)
-    return info.get("client") if info else None
-
-
-async def reset_acc_client(acc_key):
-    info = clients_by_acc.pop(acc_key, None)
-    prev = info.get("client") if info else None
-    if prev is not None and hasattr(prev, "disconnect"):
-        try:
-            await maybe_await(prev.disconnect(), timeout=3)
-        except Exception:
-            pass
-
-
-def run_async(coro):
-    if bot_loop and not bot_loop.is_closed():
-        try:
-            return asyncio.run_coroutine_threadsafe(coro, bot_loop)
-        except Exception:
-            return None
-    return None
-
-
-def schedule_bg(coro):
-    return run_async(coro)
-
-
-def pick_next_job_text(job):
-    texts = parse_multi_texts(job.get("texts") or job.get("payload") or "")
-    if not texts:
-        return str(job.get("payload") or "")
-    idx = int(job.get("text_idx") or 0) % len(texts)
-    chosen = texts[idx]
-    job["text_idx"] = (idx + 1) % len(texts)
-    job["payload"] = chosen
-    return chosen
-
-
-def classify_dialog(d, entity):
-    if getattr(d, "is_group", False) or getattr(d, "is_channel", False):
-        return "group"
-    if getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False):
-        return "group"
-    did_s = str(getattr(d, "id", None) or getattr(entity, "id", None) or "").strip()
-    if did_s.startswith("-"):
-        return "group"
-    return "private"
-
-
-async def connect_single_account(acc_obj, force_new=False):
-    acc_key = acc_obj["key"]
-    sess = (acc_obj.get("session") or "").strip()
-    if not sess:
-        return False
-
-    lock = get_conn_lock(acc_key)
-    async with lock:
-        if not force_new and is_acc_ready(acc_key):
-            return True
-
-        await reset_acc_client(acc_key)
-
-        for attempt in range(2):
-            try:
-                c = SoroushClient(StringSession(sess))
-                t0 = time.perf_counter()
-                await maybe_await(c.connect(), timeout=12)
-                if hasattr(c, "get_me"):
-                    me = await maybe_await(c.get_me(), timeout=8)
-                    if me is None and attempt == 0:
-                        await asyncio.sleep(0.4)
-                        continue
-                    fname = getattr(me, "first_name", None) or ""
-                    lname = getattr(me, "last_name", None) or ""
-                    acc_obj["name"] = f"{fname} {lname}".strip() or acc_obj.get("name") or acc_obj.get("phone") or acc_key
-
-                acc_obj["connected"] = True
-                acc_obj["kicked"] = False
-                clients_by_acc[acc_key] = {"client": c, "ready": True}
-                if acc_key == active_acc_key:
-                    state["ping"] = f"{int((time.perf_counter() - t0) * 1000)} ms"
-                    state["kicked_out"] = False
-                    state["soroush_connected"] = True
-                save_sessions()
-                push_server_log("CONN", f"اتصال پایدار {acc_obj.get('name') or acc_key} برقرار شد")
-                if not groups_by_acc.get(acc_key):
-                    asyncio.create_task(refresh_groups(acc_key, force_alive=False))
-                return True
-            except Exception as e:
-                if is_kicked_error(e):
-                    mark_account_kicked(acc_key, str(e)[:80])
-                    return False
-                await reset_acc_client(acc_key)
-                if attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
-                return False
-        return False
-
-
-async def ensure_accounts_connected(force_health=False):
-    for a in list(accounts):
-        if not a.get("session") or a.get("kicked"):
-            continue
-        k = a["key"]
-        if not is_acc_ready(k):
-            await connect_single_account(a)
-        elif force_health:
-            c = get_acc_client(k)
-            if c and hasattr(c, "get_me"):
-                try:
-                    await maybe_await(c.get_me(), timeout=8)
-                except Exception as e:
-                    if is_kicked_error(e):
-                        mark_account_kicked(k, str(e)[:80])
-                    else:
-                        push_server_log("HEAL", f"بازسازی اتصال {get_acc_label(k)} ({type(e).__name__})")
-                        await connect_single_account(a, force_new=True)
-
-
-async def refresh_groups(acc_key="", force_alive=True, kind="all"):
-    target_key = resolve_acc_key(acc_key)
-    if force_alive and not is_acc_ready(target_key):
-        acc_obj = next((a for a in accounts if a.get("key") == target_key), None)
-        if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-            await connect_single_account(acc_obj)
-
-    c = get_acc_client(target_key)
-    if c and hasattr(c, "get_dialogs"):
-        try:
-            dlgs = await maybe_await(c.get_dialogs(limit=150), timeout=10)
-            items = []
-            seen = set()
-            for d in list(dlgs or []):
-                ent = getattr(d, "entity", None) or d
-                did = str(getattr(d, "id", None) or getattr(ent, "id", None) or "").strip()
-                if not did or did in seen:
-                    continue
-                seen.add(did)
-                name = getattr(d, "name", None) or getattr(d, "title", None) or getattr(ent, "title", None) or getattr(ent, "first_name", None) or did
-                items.append({"id": did, "name": str(name), "kind": classify_dialog(d, ent)})
-            if items:
-                groups_by_acc[target_key] = items
-                _write_json(GROUPS_CACHE_FILE, groups_by_acc)
-        except Exception as e:
-            if is_kicked_error(e):
-                mark_account_kicked(target_key, str(e)[:80])
-
-    cached = groups_by_acc.get(target_key, [])
-    if kind == "group":
-        return [x for x in cached if x.get("kind") == "group"]
-    if kind == "private":
-        return [x for x in cached if x.get("kind") == "private"]
-    return cached
-
-
-async def do_send_code(raw_phone):
-    global active_acc_key
-    phone = normalize_phone(raw_phone)
-    if not phone:
-        state["auth_msg"] = "شماره تلفن نامعتبر است."
-        return {"ok": False, "msg": state["auth_msg"]}
-
-    acc_key = norm_acc_key(phone) or f"acc_{len(accounts)+1}"
-    active_acc_key = acc_key
-    state["phone"] = phone
-    state["kicked_out"] = False
-    state["auth_msg"] = f"در حال ارسال کد برای {phone}..."
-    push_server_log("AUTH", f"ارسال کد برای {phone}")
-
-    acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-    if not acc_obj:
-        acc_obj = {
-            "key": acc_key,
-            "phone": phone,
-            "name": phone,
-            "session": "",
-            "connected": False,
-            "kicked": False,
-        }
-        accounts.append(acc_obj)
-    else:
-        acc_obj["phone"] = phone
-        acc_obj["kicked"] = False
-
-    lock = get_conn_lock(acc_key)
-    async with lock:
-        try:
-            old_pend = pending_auth_by_acc.pop(acc_key, None)
-            if old_pend and old_pend.get("client") is not None:
-                try:
-                    await maybe_await(old_pend["client"].disconnect(), timeout=3)
-                except Exception:
-                    pass
-
-            c = SoroushClient(StringSession())
-            await maybe_await(c.connect(), timeout=12)
-
-            res = None
-            sent_ok = False
-            last_err = None
-            for fn in (
-                lambda: c.send_code_request(phone) if hasattr(c, "send_code_request") else None,
-                lambda: c.send_code(phone) if hasattr(c, "send_code") else None,
-                lambda: c.sign_in(phone=phone) if hasattr(c, "sign_in") else None,
-            ):
-                coro = fn()
-                if coro is None:
-                    continue
-                try:
-                    res = await maybe_await(coro, timeout=12)
-                    sent_ok = True
-                    break
-                except TypeError as te:
-                    last_err = te
-                    continue
-                except Exception as ex:
-                    last_err = ex
-                    break
-
-            if not sent_ok:
-                raise RuntimeError(str(last_err or "متد ارسال کد در splusthon پاسخ نداد."))
-
-            code_hash = None
-            if res is not None:
-                code_hash = getattr(res, "phone_code_hash", None) or (
-                    res.get("phone_code_hash") if isinstance(res, dict) else None
-                )
-
-            pending_auth_by_acc[acc_key] = {
-                "phone": phone,
-                "phone_code_hash": code_hash,
-                "client": c,
-            }
-            state["auth_msg"] = f"کد برای {phone} ارسال شد؛ کد را وارد کنید."
-            push_server_log("AUTH", f"کد برای {phone} ارسال شد")
-            return {"ok": True, "msg": state["auth_msg"], "active_acc_key": acc_key}
-        except Exception as e:
-            state["auth_msg"] = f"خطا در ارسال کد: {e}"
-            push_server_log("ERR", f"ارسال کد {phone}: {e}")
-            return {"ok": False, "msg": state["auth_msg"]}
-
-
-async def do_verify_code(code):
-    global active_acc_key
-    code = str(code or "").strip()
-    if not code:
-        state["auth_msg"] = "کد تایید را وارد کنید."
-        return {"ok": False, "msg": state["auth_msg"]}
-
-    act = get_active_account()
-    acc_key = (act["key"] if act else "") or norm_acc_key(state.get("phone"))
-    pend = pending_auth_by_acc.get(acc_key) or {}
-    phone = normalize_phone(pend.get("phone") or state.get("phone") or (act.get("phone") if act else ""))
-    if phone and not acc_key:
-        acc_key = norm_acc_key(phone)
-        active_acc_key = acc_key
-
-    code_hash = pend.get("phone_code_hash")
-    state["auth_msg"] = "در حال تایید کد..."
-    push_server_log("AUTH", f"تایید کد برای {phone or acc_key}")
-
-    lock = get_conn_lock(acc_key)
-    async with lock:
-        try:
-            c = pend.get("client")
-            if c is None:
-                c = SoroushClient(StringSession())
-                await maybe_await(c.connect(), timeout=12)
-
-            signed_in = False
-            last_err = None
-            call_variants = []
-            if code_hash:
-                call_variants.extend([
-                    lambda: c.sign_in(phone=phone, code=code, phone_code_hash=code_hash),
-                    lambda: c.sign_in(phone, code, code_hash),
-                ])
-            call_variants.extend([
-                lambda: c.sign_in(phone=phone, code=code),
-                lambda: c.sign_in(phone, code),
-                lambda: c.sign_in(code=code),
-            ])
-
-            for fn in call_variants:
-                coro = fn()
-                if coro is None:
-                    continue
-                try:
-                    await maybe_await(coro, timeout=12)
-                    signed_in = True
-                    break
-                except TypeError as te:
-                    last_err = te
-                    continue
-                except Exception as ex:
-                    last_err = ex
-                    break
-
-            if not signed_in:
-                raise RuntimeError(str(last_err or "کد تایید پذیرفته نشد."))
-
-            sess = ""
-            if getattr(c, "session", None) and hasattr(c.session, "save"):
-                sess = str(c.session.save() or "").strip()
-
-            name = phone or acc_key
-            if hasattr(c, "get_me"):
-                try:
-                    me = await maybe_await(c.get_me(), timeout=8)
-                    if me:
-                        full = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip()
-                        name = full or getattr(me, "username", "") or name
-                except Exception:
-                    pass
-
-            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-            if not acc_obj:
-                acc_obj = {
-                    "key": acc_key,
-                    "phone": phone or acc_key,
-                    "name": name,
-                    "session": sess,
-                    "connected": True,
-                    "kicked": False,
-                }
-                accounts.append(acc_obj)
-            else:
-                acc_obj["phone"] = phone or acc_obj.get("phone", "")
-                acc_obj["name"] = name
-                acc_obj["session"] = sess
-                acc_obj["connected"] = True
-                acc_obj["kicked"] = False
-
-            prev_info = clients_by_acc.pop(acc_key, None)
-            if prev_info and prev_info.get("client") is not None and prev_info.get("client") is not c:
-                try:
-                    await maybe_await(prev_info["client"].disconnect(), timeout=3)
-                except Exception:
-                    pass
-
-            clients_by_acc[acc_key] = {"client": c, "ready": True}
-            pending_auth_by_acc.pop(acc_key, None)
-            active_acc_key = acc_key
-            save_sessions()
-
-            state["phone"] = phone or acc_key
-            state["kicked_out"] = False
-            state["soroush_connected"] = True
-            state["auth_msg"] = f"اکانت {name} متصل شد."
-            push_server_log("AUTH", f"اکانت {name} ({phone}) با موفقیت متصل شد")
-            asyncio.create_task(refresh_groups(acc_key, force_alive=False))
-            return {"ok": True, "msg": state["auth_msg"], "active_acc_key": acc_key}
-        except Exception as e:
-            state["soroush_connected"] = False
-            state["auth_msg"] = f"خطا در تایید کد: {e}"
-            push_server_log("ERR", f"تایید کد {phone or acc_key}: {e}")
-            return {"ok": False, "msg": state["auth_msg"]}
-
-
-async def lookup_message_in_account(acc_key, link_raw):
-    if not is_acc_ready(acc_key):
-        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-        if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-            await connect_single_account(acc_obj)
-
-    raw_chat, msg_id, clean_link = parse_splus_link(link_raw)
-    c = get_acc_client(acc_key)
-    peer_cands = peer_candidates(raw_chat)
-    resolved_chat = str(peer_cands[0]) if peer_cands else clean_target(raw_chat)
-    channel_name = resolved_chat
-    found_text = ""
-
-    if is_acc_ready(acc_key) and c is not None:
-        if hasattr(c, "get_dialogs"):
-            try:
-                dlgs = await maybe_await(c.get_dialogs(limit=150), timeout=8)
-                s_abs = raw_chat.lstrip("-")
-                s_core = s_abs[3:] if (s_abs.startswith("100") and len(s_abs) > 5) else s_abs
-                for d in list(dlgs or []):
-                    ent = getattr(d, "entity", None) or d
-                    did_str = str(getattr(d, "id", None) or getattr(ent, "id", None) or "").strip()
-                    did_abs = did_str.lstrip("-")
-                    did_core = did_abs[3:] if (did_abs.startswith("100") and len(did_abs) > 5) else did_abs
-                    uname = str(getattr(ent, "username", None) or "").lstrip("@").strip()
-                    title = str(getattr(d, "name", None) or getattr(d, "title", None) or getattr(ent, "title", None) or getattr(ent, "first_name", None) or "").strip()
-                    if (s_abs and (s_abs == did_abs or (s_core and s_core == did_core))) or (uname and raw_chat.lstrip("@").lower() == uname.lower()):
-                        if title:
-                            channel_name = title
-                        if did_str.lstrip("-").isdigit():
-                            for pv in peer_candidates(did_str):
-                                if pv not in peer_cands:
-                                    peer_cands.insert(0, pv)
-                            resolved_chat = str(peer_cands[0])
-                        break
-            except Exception:
-                pass
-
-        if hasattr(c, "get_messages"):
-            for peer in peer_cands:
-                try:
-                    res = await maybe_await(c.get_messages(peer, ids=int(msg_id)), timeout=7)
-                    if res is not None:
-                        item = res[0] if isinstance(res, (list, tuple)) and res else res
-                        found_text = extract_msg_text(item)
-                        resolved_chat = str(peer)
-                        if found_text:
-                            break
-                except Exception:
-                    continue
-
-    return {
-        "ok": True,
-        "chat_id": resolved_chat,
-        "channel_name": channel_name or resolved_chat,
-        "msg_id": int(msg_id),
-        "link": clean_link,
-        "source_label": f"پیام #{msg_id} از «{channel_name or resolved_chat}» پیدا شد" if found_text else f"پیام #{msg_id} در «{channel_name or resolved_chat}» (متن را بررسی و تایید کنید)",
-        "text": found_text,
-        "note": "",
+try:
+    from PIL import Image
+    im = Image.open(src).convert("RGBA")
+    w, h = im.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    im = im.crop((left, top, left + side, top + side))
+    for folder, px in sizes.items():
+        out_dir = os.path.join("app/src/main/res", folder)
+        os.makedirs(out_dir, exist_ok=True)
+        im.resize((px, px), Image.LANCZOS).save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+        im.resize((px, px), Image.LANCZOS).save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+except Exception:
+    for folder in sizes:
+        out_dir = os.path.join("app/src/main/res", folder)
+        os.makedirs(out_dir, exist_ok=True)
+        shutil.copy2(src, os.path.join(out_dir, "ic_launcher.png"))
+        shutil.copy2(src, os.path.join(out_dir, "ic_launcher_round.png"))
+' "$LATEST_IMG"
+fi
+
+if [ -f "app/src/main/res/values/strings.xml" ]; then
+  python3 -c '
+import re, pathlib
+p = pathlib.Path("app/src/main/res/values/strings.xml")
+txt = p.read_text(encoding="utf-8")
+if re.search(r"<string\s+name=\"app_name\">.*?</string>", txt):
+    txt = re.sub(r"<string\s+name=\"app_name\">.*?</string>", "<string name=\"app_name\">Server on</string>", txt)
+else:
+    txt = txt.replace("</resources>", "    <string name=\"app_name\">Server on</string>\n</resources>")
+p.write_text(txt, encoding="utf-8")
+'
+fi
+
+cat << 'EOF' > app/src/main/assets/panel.html
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Server on</title>
+  <style>
+    :root {
+      --bg: #050505;
+      --card: #0c0b07;
+      --card-2: #14120a;
+      --border: #2e2509;
+      --yellow: #f5b800;
+      --yellow-bright: #ffd426;
+      --yellow-dim: #241c05;
+      --text: #f7f4e8;
+      --muted: #a69b74;
+      --danger: #e53948;
+      --warn: #ff9f1c;
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", Tahoma, sans-serif; }
+    body { margin: 0; padding: 12px; background: var(--bg); color: var(--text); -webkit-tap-highlight-color: transparent; }
+    .box { max-width: 520px; margin: 0 auto 10px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    h3.panel-title { margin: 0 0 10px; font-size: 14px; font-weight: 800; color: var(--yellow); border-bottom: 1px solid #261e07; padding-bottom: 7px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 5px; }
+    input, textarea { width: 100%; background: #070603; color: var(--text); border: 1px solid #33290b; border-radius: 9px; padding: 9px 11px; font-size: 13px; outline: none; }
+    input:focus, textarea:focus { border-color: var(--yellow); }
+    textarea.txt-box { min-height: 52px; margin-top: 6px; resize: vertical; }
+    button { border: 0; border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: bold; cursor: pointer; color: #120d00; background: var(--yellow); }
+    .btn-dark { background: #141108; color: var(--text); border: 1px solid #33290b; }
+    .btn-yellow { background: var(--yellow); color: #120d00; }
+    .btn-warn { background: var(--warn); color: #120d00; }
+    .btn-red { background: var(--danger); color: #fff; }
+    .mini { width: auto; padding: 5px 10px; font-size: 11px; margin-top: 0; }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .stat { background: var(--card-2); border: 1px solid #2a2108; border-radius: 8px; padding: 8px; text-align: center; }
+    .stat .v { font-size: 15px; font-weight: 800; color: var(--yellow); }
+    .stat .k { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .item { background: var(--card-2); border: 1px solid #2a2108; border-radius: 8px; padding: 8px; margin-top: 8px; font-size: 12px; line-height: 1.7; }
+    .item.active-acc { border-color: var(--yellow); background: var(--yellow-dim); }
+    .small { font-size: 12px; color: var(--muted); margin-top: 6px; word-break: break-word; }
+    .ok-txt { color: var(--yellow-bright); font-size: 12px; margin-top: 6px; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-left: 6px; background: var(--warn); }
+    .dot.on { background: var(--yellow); }
+    .top-tab { flex: 1; background: #100d05; color: var(--muted); border: 1px solid #2c2309; }
+    .top-tab.active { background: var(--yellow); color: #120d00; border-color: var(--yellow); }
+    .chat-list { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; max-height: 105px; overflow-y: auto; }
+    .cbtn { background: #141108; color: var(--text); border: 1px solid #33290b; padding: 4px 8px; font-size: 11px; }
+    .preview-box { background: #080703; border: 1px dashed #4a3b0d; border-radius: 8px; padding: 8px; margin-top: 8px; font-size: 12px; display: none; }
+    .terminal-box { background: #040403; border: 1px solid #3a2e0a; border-radius: 9px; padding: 9px; font-family: Consolas, "Courier New", monospace; font-size: 11px; line-height: 1.6; color: var(--yellow-bright); max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; direction: ltr; text-align: left; }
+  </style>
+</head>
+<body>
+  <div id="mainPanel">
+    <div class="box">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <div style="font-weight:800; font-size:15px; color:var(--yellow);">Server on</div>
+          <div id="connStatus" class="small"><span id="connDot" class="dot"></span>در حال اتصال به سرور...</div>
+        </div>
+        <div class="small">پینگ: <b id="pingVal" style="color:var(--yellow);">-</b></div>
+      </div>
+      <div class="small">سرور: <span id="apiUrlLabel" dir="ltr" style="color:var(--yellow);">-</span></div>
+      <div class="row">
+        <input id="apiBaseInp" type="text" dir="ltr" placeholder="https://..." style="flex:1;" />
+        <button type="button" class="mini btn-yellow" onclick="saveApiBase()">ذخیره سرور</button>
+      </div>
+      <div class="grid-3" style="margin-top:8px;">
+        <div class="stat"><div id="runCnt" class="v">0</div><div class="k">فعال روی سرور</div></div>
+        <div class="stat"><div id="okCnt" class="v">0</div><div class="k">ارسال موفق</div></div>
+        <div class="stat"><div id="replyCnt" class="v">0</div><div class="k">ریپلای فعال</div></div>
+      </div>
+    </div>
+
+    <div class="box">
+      <h3 class="panel-title">اتصال اکانت سروش به سرور</h3>
+      <label>شماره تلفن:</label>
+      <input id="phoneInp" type="text" placeholder="+98912..." dir="ltr" />
+      <button type="button" id="sendCodeBtn" onclick="sendPhone()">ارسال کد</button>
+      <div id="codeWrap" style="display:none; margin-top:8px;">
+        <label>کد تایید:</label>
+        <input id="codeInp" type="text" placeholder="کد را وارد کنید" dir="ltr" />
+        <button type="button" id="verifyCodeBtn" class="btn-yellow" onclick="verifyCode()">تایید کد</button>
+      </div>
+      <div id="authMsg" class="small">-</div>
+      <div class="small" style="margin-top:10px; color:var(--yellow);">اکانت‌های ثبت‌شده:</div>
+      <div id="accList"><div class="small">اکانتی ثبت نشده است.</div></div>
+    </div>
+
+    <div class="box">
+      <div class="row" style="margin-top:0;">
+        <button type="button" id="tabSpam" class="top-tab active" onclick="setMode('spam')">ارسال پیام</button>
+        <button type="button" id="tabForward" class="top-tab" onclick="setMode('forward')">فوروارد</button>
+        <button type="button" id="tabReply" class="top-tab" onclick="setMode('reply')">ریپلای</button>
+      </div>
+
+      <div class="row">
+        <button type="button" class="mini btn-dark" onclick="fetchChats('group')">دریافت گروه</button>
+        <button type="button" class="mini btn-dark" onclick="fetchChats('private')">دریافت شخصی</button>
+      </div>
+      <div id="chatsBox" class="chat-list"></div>
+
+      <div id="spamSection">
+        <label>مقصد ارسال پیام:</label>
+        <input id="spamTargetInp" type="text" placeholder="گروه یا پی‌وی را انتخاب یا وارد کنید" />
+        <div class="row" style="justify-content:space-between;">
+          <label style="margin:0;">متن‌ها:</label>
+          <button type="button" class="mini btn-dark" onclick="addTextField('spamTextsList')">+ افزودن متن جدید</button>
+        </div>
+        <div id="spamTextsList"><textarea class="txt-box" placeholder="متن را وارد کنید..."></textarea></div>
+        <div class="row">
+          <div style="flex:1;"><label>فاصله زمانی (ثانیه):</label><input id="spamSecInp" type="number" value="1" min="0.05" step="0.1" /></div>
+          <div style="flex:1;"><label>تعداد کل (0 = نامحدود):</label><input id="spamMaxInp" type="number" value="10" min="0" /></div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button type="button" class="btn-yellow" style="flex:1;" onclick="addSpamJob()">شروع ارسال پیام</button>
+          <button type="button" class="btn-dark" onclick="resetSpamForm()">فرم جدید</button>
+        </div>
+        <div id="spamMsg" class="small"></div>
+      </div>
+
+      <div id="forwardSection" style="display:none;">
+        <label>مقصد فوروارد:</label>
+        <input id="fwdTargetInp" type="text" placeholder="مقصد را انتخاب یا وارد کنید" />
+        <label>لینک پیام سروش پلاس:</label>
+        <div class="row">
+          <input id="fwdLinkInp" type="text" placeholder="https://splus.ir/..." dir="ltr" style="flex:1;" />
+          <button type="button" class="mini btn-yellow" onclick="findFwdMsg()">پیدا کردن پیام</button>
+        </div>
+        <div id="fwdPreview" class="preview-box">
+          <div><b>چت:</b> <span id="fwdChatName">-</span> (<span id="fwdChatId">-</span>) | <b>پیام:</b> #<span id="fwdMsgId">-</span></div>
+          <label>محتوای پیام (قابل ویرایش قبل از تایید):</label>
+          <textarea id="fwdMsgText" class="txt-box"></textarea>
+          <div class="row">
+            <button type="button" class="mini btn-yellow" onclick="confirmFwdMsg()">تایید محتوای پیام</button>
+            <span id="fwdConfirmStatus" class="ok-txt" style="margin-top:0;"></span>
+          </div>
+        </div>
+        <div class="row">
+          <div style="flex:1;"><label>فاصله زمانی (ثانیه):</label><input id="fwdSecInp" type="number" value="1" min="0.05" step="0.1" /></div>
+          <div style="flex:1;"><label>تعداد کل (0 = نامحدود):</label><input id="fwdMaxInp" type="number" value="0" min="0" /></div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button type="button" class="btn-yellow" style="flex:1;" onclick="addForwardJob()">شروع فوروارد</button>
+          <button type="button" class="btn-dark" onclick="resetForwardForm()">فرم جدید</button>
+        </div>
+        <div id="fwdMsg" class="small"></div>
+      </div>
+
+      <div id="replySection" style="display:none;">
+        <label>لینک پیام سروش پلاس:</label>
+        <div class="row">
+          <input id="replyLinkInp" type="text" placeholder="https://splus.ir/..." dir="ltr" style="flex:1;" />
+          <button type="button" class="mini btn-yellow" onclick="findReplyMsg()">پیدا کردن پیام</button>
+        </div>
+        <div id="replyPreview" class="preview-box">
+          <div><b>چت:</b> <span id="replyChatName">-</span> (<span id="replyChatId">-</span>) | <b>پیام:</b> #<span id="replyMsgId">-</span></div>
+          <label>محتوای پیام پیدا‌شده:</label>
+          <textarea id="replySourceText" class="txt-box" placeholder="محتوای پیام..."></textarea>
+          <div class="row">
+            <button type="button" class="mini btn-yellow" onclick="confirmReplySource()">تایید محتوای پیام</button>
+            <span id="replySourceStatus" class="ok-txt" style="margin-top:0;"></span>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <label style="margin:0;">متن ریپلای:</label>
+          <button type="button" class="mini btn-dark" onclick="addTextField('replyTextsList')">+ افزودن متن جدید</button>
+        </div>
+        <div id="replyTextsList"><textarea class="txt-box" placeholder="متن ریپلای را وارد کنید..."></textarea></div>
+        <div class="row">
+          <div style="flex:1;"><label>فاصله زمانی (ثانیه):</label><input id="replySecInp" type="number" value="1" min="0.05" step="0.1" /></div>
+          <div style="flex:1;"><label>تعداد کل (0 = نامحدود):</label><input id="replyMaxInp" type="number" value="0" min="0" /></div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button type="button" class="btn-yellow" style="flex:1;" onclick="addReplyJob()">شروع ریپلای</button>
+          <button type="button" class="btn-dark" onclick="resetReplyForm()">فرم جدید</button>
+        </div>
+        <div id="replyMsg" class="small"></div>
+      </div>
+    </div>
+
+    <div class="box">
+      <h3 class="panel-title">لیست تسک‌های ثبت‌شده روی سرور</h3>
+      <div id="jobsList"><div class="small">تسکی ثبت نشده است.</div></div>
+    </div>
+
+    <div class="box">
+      <div class="row" style="justify-content:space-between; margin-top:0;">
+        <h3 class="panel-title" style="border-bottom:0; margin-bottom:0; padding-bottom:0;">ترمینال زنده سرور</h3>
+        <button type="button" class="mini btn-dark" onclick="clearServerLogs()">پاک کردن ترمینال</button>
+      </div>
+      <div id="serverTerminal" class="terminal-box" style="margin-top:8px;">[boot] connecting terminal...</div>
+    </div>
+  </div>
+
+  <script>
+    const DEFAULT_API = "https://soro-32h1.onrender.com";
+    let API_BASE = localStorage.getItem("soroush_api_base") || DEFAULT_API;
+    let mode = "spam";
+    let isPolling = false;
+    let lastState = { accounts: [], active_acc_key: "", jobs: [], server_logs: [] };
+    let fwdConfirmed = false;
+    let fwdMeta = { chat_id: "", channel_name: "", msg_id: 0, text: "", link: "" };
+    let replyConfirmed = false;
+    let replyMeta = { chat_id: "", channel_name: "", msg_id: 0, text: "", link: "" };
+
+    function esc(s) {
+      return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }
 
-
-async def execute_job_step(job, raw_target, text_payload):
-    acc_key = job.get("acc_key") or resolve_acc_key("")
-    lock = get_send_lock(acc_key)
-
-    async with lock:
-        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-        c = get_acc_client(acc_key)
-        if not is_acc_ready(acc_key) or c is None:
-            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                await connect_single_account(acc_obj, force_new=True)
-                c = get_acc_client(acc_key)
-        if not is_acc_ready(acc_key) or c is None:
-            raise RuntimeError("اتصال مجدد در حال انجام است")
-
-        mode = job.get("mode") or "spam"
-        dst_cands = peer_candidates(raw_target)
-        if not dst_cands:
-            raise ValueError("مقصد نامعتبر است")
-
-        try:
-            if mode == "reply":
-                reply_id = int(job.get("msg_id") or 0)
-                if reply_id <= 0:
-                    raise ValueError("شناسه پیام ریپلای نامعتبر است")
-                last_err = None
-                for peer in dst_cands:
-                    for kw in ("reply_to", "reply_to_msg_id"):
-                        try:
-                            await maybe_await(c.send_message(peer, text_payload, **{kw: reply_id}), timeout=7)
-                            add_job_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_id})")
-                            return
-                        except TypeError as te:
-                            last_err = te
-                        except Exception as e:
-                            last_err = e
-                            if is_kicked_error(e):
-                                raise
-                            break
-                    try:
-                        await maybe_await(c.send_message(peer, text_payload), timeout=7)
-                        add_job_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_id})")
-                        return
-                    except Exception as e2:
-                        last_err = e2
-                        if is_kicked_error(e2):
-                            raise
-                raise last_err or RuntimeError("ریپلای ارسال نشد")
-
-            if mode == "forward":
-                src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
-                msg_id = int(job.get("msg_id") or 0)
-                last_err = None
-                if src_cands and msg_id > 0:
-                    for fn_name in ("forward_messages", "forward_message"):
-                        fn = getattr(c, fn_name, None)
-                        if not callable(fn):
-                            continue
-                        for dst_p in dst_cands:
-                            for src_p in src_cands:
-                                for call_fn in (
-                                    lambda: fn(dst_p, msg_id, from_peer=src_p),
-                                    lambda: fn(dst_p, [msg_id], from_peer=src_p),
-                                ):
-                                    try:
-                                        await maybe_await(call_fn(), timeout=7)
-                                        add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                                        return
-                                    except TypeError:
-                                        continue
-                                    except Exception as e:
-                                        last_err = e
-                                        if is_kicked_error(e):
-                                            raise
-                if str(text_payload or "").strip():
-                    for dst_p in dst_cands:
-                        try:
-                            await maybe_await(c.send_message(dst_p, text_payload), timeout=7)
-                            add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                            return
-                        except Exception as e:
-                            last_err = e
-                            if is_kicked_error(e):
-                                raise
-                raise last_err or RuntimeError("فوروارد انجام نشد")
-
-            last_err = None
-            for peer in dst_cands:
-                try:
-                    await maybe_await(c.send_message(peer, text_payload), timeout=7)
-                    add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
-                    return
-                except Exception as e:
-                    last_err = e
-                    if is_kicked_error(e):
-                        raise
-            raise last_err or RuntimeError("ارسال پیام ناموفق بود")
-        except Exception as send_err:
-            if not is_kicked_error(send_err) and acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                await connect_single_account(acc_obj, force_new=True)
-            raise
-
-
-async def run_job_worker(job):
-    next_due = time.monotonic()
-    job["_last_ok_mono"] = time.monotonic()
-
-    while job in jobs:
-        if not job.get("running"):
-            next_due = time.monotonic()
-            await asyncio.sleep(0.05)
-            continue
-
-        delay_sec = parse_delay_seconds(job.get("delay_sec"), job.get("speed_ms"))
-        job["delay_sec"] = delay_sec
-        job["speed_ms"] = int(round(delay_sec * 1000))
-
-        max_c = max(0, int(job.get("max_count") or 0))
-        ok_c = max(0, int(job.get("ok") or 0))
-        if max_c > 0 and ok_c >= max_c:
-            job["running"] = False
-            job["remaining_count"] = 0
-            job["heal_state"] = "completed"
-            save_jobs()
-            continue
-
-        now_m = time.monotonic()
-        if now_m < next_due:
-            await asyncio.sleep(min(0.05, next_due - now_m))
-            continue
-
-        next_due = max(time.monotonic() + delay_sec, next_due + delay_sec)
-
-        acc_key = job.get("acc_key") or resolve_acc_key("")
-        if not is_acc_ready(acc_key):
-            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                await connect_single_account(acc_obj, force_new=True)
-            if not is_acc_ready(acc_key):
-                job["heal_state"] = "reconnecting"
-                job["last_error"] = "در حال اتصال مجدد..."
-                continue
-
-        targets = [clean_target(x) for x in (job.get("targets") or [])[:MAX_TARGETS_PER_JOB] if clean_target(x)]
-        if not targets:
-            job["running"] = False
-            save_jobs()
-            continue
-
-        idx = int(job.get("t_idx") or 0) % len(targets)
-        target = targets[idx]
-        chosen_text = pick_next_job_text(job)
-
-        try:
-            await asyncio.wait_for(execute_job_step(job, target, chosen_text), timeout=16)
-            ok_c = int(job.get("ok") or 0) + 1
-            rem_c = max(0, max_c - ok_c) if max_c > 0 else 0
-            job["ok"] = ok_c
-            job["remaining_count"] = rem_c
-            job["t_idx"] = (idx + 1) % len(targets)
-            job["_last_ok_mono"] = time.monotonic()
-            job["last_error"] = ""
-            job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
-            if max_c > 0 and ok_c >= max_c:
-                job["running"] = False
-                job["remaining_count"] = 0
-                job["heal_state"] = "completed"
-                add_job_log(job, f"DONE -> {max_c} پیام ارسال شد")
-            save_jobs()
-        except Exception as e:
-            err_txt = str(e) or type(e).__name__
-            if is_kicked_error(err_txt):
-                mark_account_kicked(acc_key, err_txt[:80])
-                continue
-            job["fail"] = int(job.get("fail") or 0) + 1
-            job["last_error"] = err_txt[:90]
-            job["t_idx"] = (idx + 1) % len(targets)
-            add_job_log(job, f"RETRY -> {err_txt[:70]}")
-            save_jobs()
-
-
-async def supervisor():
-    active_tasks = {}
-    tick = 0
-    try:
-        await ensure_accounts_connected(force_health=False)
-    except Exception:
-        pass
-
-    while True:
-        try:
-            now_m = time.monotonic()
-            current_ids = {j["id"] for j in jobs}
-            for jid in list(active_tasks.keys()):
-                if jid not in current_ids or active_tasks[jid].done():
-                    active_tasks.pop(jid, None)
-
-            for j in list(jobs):
-                jid = j["id"]
-                delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
-                stall_limit = max(25.0, delay_sec * 8.0)
-                last_ok = float(j.get("_last_ok_mono") or now_m)
-
-                if j.get("running") and jid in active_tasks and (now_m - last_ok) > stall_limit:
-                    push_server_log("WATCHDOG", f"تسک #{jid} بیش از {stall_limit:.0f}s بدون ارسال ماند؛ ریست واکر و سوکت")
-                    active_tasks[jid].cancel()
-                    active_tasks.pop(jid, None)
-                    j["_last_ok_mono"] = now_m
-                    j["heal_state"] = "تازه‌سازی اتصال..."
-                    acc_obj = next((a for a in accounts if a.get("key") == j.get("acc_key")), None)
-                    if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                        await connect_single_account(acc_obj, force_new=True)
-
-                if jid not in active_tasks:
-                    j.setdefault("_last_ok_mono", now_m)
-                    active_tasks[jid] = asyncio.create_task(run_job_worker(j))
-
-            tick += 1
-            if tick % 120 == 0:
-                await ensure_accounts_connected(force_health=True)
-            if tick % 200 == 0:
-                save_sessions()
-                save_jobs()
-        except Exception as ex:
-            push_server_log("ERR", f"supervisor: {ex}")
-        await asyncio.sleep(0.25)
-
-
-def start_bot_thread():
-    global bot_loop
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    bot_loop = loop
-    push_server_log("SYS", "موتور پایدار سروش (Flask + splusthon) فعال شد")
-    while True:
-        try:
-            loop.run_until_complete(supervisor())
-        except Exception as ex:
-            push_server_log("ERR", f"ریست حلقه: {ex}")
-            time.sleep(0.5)
-
-
-@app.route("/")
-@app.route("/health")
-def health():
-    return jsonify({"ok": True, "engine": "Flask+splusthon", "accounts": len(accounts), "jobs": len(jobs)}), 200
-
-
-@app.route("/api/send_phone")
-def api_send_phone():
-    phone = (request.args.get("phone") or "").strip()
-    if not phone:
-        return jsonify({"ok": False, "auth_msg": "شماره تلفن را وارد کنید.", "active_acc_key": active_acc_key, "event_seq": event_seq})
-    state["auth_msg"] = f"در حال ارسال کد برای {phone}..."
-    fut = run_async(do_send_code(phone))
-    if fut:
-        try:
-            out = fut.result(timeout=18)
-            return jsonify({"ok": bool(out.get("ok")), "auth_msg": state["auth_msg"], "active_acc_key": active_acc_key, "event_seq": event_seq})
-        except Exception as e:
-            state["auth_msg"] = f"خطا در ارسال کد: {e}"
-    return jsonify({"ok": False, "auth_msg": state["auth_msg"], "active_acc_key": active_acc_key, "event_seq": event_seq})
-
-
-@app.route("/api/verify_code")
-def api_verify_code():
-    code = (request.args.get("code") or "").strip()
-    if not code:
-        return jsonify({"ok": False, "auth_msg": "کد تایید را وارد کنید.", "active_acc_key": active_acc_key, "event_seq": event_seq, "event_notice": state["event_notice"]})
-    state["auth_msg"] = "در حال تایید کد..."
-    fut = run_async(do_verify_code(code))
-    if fut:
-        try:
-            out = fut.result(timeout=18)
-            return jsonify({"ok": bool(out.get("ok")), "auth_msg": state["auth_msg"], "active_acc_key": active_acc_key, "event_seq": event_seq, "event_notice": state["event_notice"]})
-        except Exception as e:
-            state["auth_msg"] = f"خطا در تایید کد: {e}"
-    return jsonify({"ok": False, "auth_msg": state["auth_msg"], "active_acc_key": active_acc_key, "event_seq": event_seq, "event_notice": state["event_notice"]})
-
-
-@app.route("/api/switch_account")
-def api_switch_account():
-    global active_acc_key
-    key = norm_acc_key(request.args.get("key") or "")
-    for a in accounts:
-        if a.get("key") == key:
-            active_acc_key = key
-            state["phone"] = a.get("phone", "")
-            state["kicked_out"] = bool(a.get("kicked"))
-            state["soroush_connected"] = is_acc_ready(key)
-            state["auth_msg"] = f"اکانت فعال: {a.get('name') or a.get('phone')}"
-            push_server_log("ACC", f"تغییر اکانت به {a.get('name') or a.get('phone')}")
-            save_sessions()
-            if not groups_by_acc.get(key):
-                schedule_bg(refresh_groups(key))
-            return jsonify({"ok": True, "active_acc_key": active_acc_key, "groups": groups_by_acc.get(key, []), "event_seq": event_seq})
-    return jsonify({"ok": False, "msg": "اکانت پیدا نشد."})
-
-
-@app.route("/api/del_account")
-def api_del_account():
-    global active_acc_key
-    idx = int(request.args.get("index", -1))
-    removed = accounts.pop(idx) if 0 <= idx < len(accounts) else None
-    if removed:
-        rkey = removed["key"]
-        schedule_bg(reset_acc_client(rkey))
-        groups_by_acc.pop(rkey, None)
-        _write_json(GROUPS_CACHE_FILE, groups_by_acc)
-        jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
-        save_jobs()
-        push_server_log("ACC", f"اکانت {removed.get('name') or rkey} حذف شد")
-    active_acc_key = accounts[0]["key"] if accounts else ""
-    save_sessions()
-    state["soroush_connected"] = is_acc_ready(active_acc_key) if active_acc_key else False
-    return jsonify({"ok": True, "active_acc_key": active_acc_key, "event_seq": event_seq})
-
-
-@app.route("/api/groups")
-def api_groups():
-    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
-    kind = (request.args.get("kind") or "all").strip().lower()
-    if kind not in ("all", "group", "private"):
-        kind = "all"
-    schedule_bg(refresh_groups(acc_key, kind=kind))
-    cached = groups_by_acc.get(acc_key, [])
-    return jsonify([x for x in cached if kind == "all" or x.get("kind") == kind])
-
-
-@app.route("/api/fetch_msg")
-def api_fetch_msg():
-    link = (request.args.get("link") or "").strip()
-    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
-    if not link:
-        return jsonify({"ok": False, "msg": "لینک پیام را وارد کنید."})
-    fut = run_async(lookup_message_in_account(acc_key, link))
-    if fut:
-        try:
-            return jsonify(fut.result(timeout=9))
-        except Exception:
-            pass
-    raw_chat, msg_id, clean_link = parse_splus_link(link)
-    return jsonify({
-        "ok": True,
-        "chat_id": clean_target(raw_chat),
-        "channel_name": clean_target(raw_chat),
-        "msg_id": msg_id,
-        "link": clean_link,
-        "source_label": f"پیام #{msg_id} از {clean_target(raw_chat)}",
-        "text": "",
-        "note": "",
-    })
-
-
-@app.route("/api/add_job")
-def api_add_job():
-    global job_seq
-    acc_key = resolve_acc_key(request.args.get("acc_key") or "")
-    if not is_acc_ready(acc_key):
-        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-        if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-            schedule_bg(connect_single_account(acc_obj))
-        return jsonify({"ok": False, "msg": "اکانت متصل نیست؛ کمی صبر کن و دوباره بزن."})
-
-    mode = (request.args.get("mode") or "spam").strip().lower()
-    if mode not in ("spam", "forward", "reply"):
-        mode = "spam"
-
-    texts = parse_multi_texts(request.args.get("texts") or request.args.get("payload") or "")
-    payload = texts[0] if texts else (request.args.get("payload") or "")
-    raw_link = (request.args.get("link") or "").strip()
-    raw_targets = (request.args.get("targets") or "").strip()
-
-    parsed_chat, parsed_msg_id = ("", 0)
-    if raw_link:
-        parsed_chat, parsed_msg_id, _ = parse_splus_link(raw_link)
-
-    msg_id = int(request.args.get("msg_id") or parsed_msg_id or 0)
-    src_chat = clean_target(request.args.get("source_chat") or parsed_chat or "")
-    target_source = raw_targets or (src_chat if mode == "reply" else "")
-    targets = [clean_target(x) for x in re.split(r"[,\n]+", target_source) if clean_target(x)][:MAX_TARGETS_PER_JOB]
-
-    if not targets:
-        return jsonify({"ok": False, "msg": "مقصد را وارد کنید."})
-    if mode == "reply" and msg_id <= 0:
-        return jsonify({"ok": False, "msg": "شناسه پیام برای ریپلای نامعتبر است."})
-    if mode in ("spam", "reply") and not payload.strip():
-        return jsonify({"ok": False, "msg": "متن پیام خالی است."})
-    if mode == "forward" and not payload.strip() and msg_id <= 0:
-        return jsonify({"ok": False, "msg": "ابتدا لینک پیام را تایید کنید."})
-
-    job_seq += 1
-    delay_sec = parse_delay_seconds(request.args.get("delay_sec"), request.args.get("speed_ms"))
-    max_c = max(0, int(request.args.get("max_count") or 0))
-
-    job = {
-        "id": str(job_seq),
-        "acc_key": acc_key,
-        "acc_label": get_acc_label(acc_key),
-        "mode": mode,
-        "source_chat": src_chat,
-        "msg_id": msg_id,
-        "link": raw_link,
-        "texts": texts if texts else ([payload] if payload else []),
-        "payload": payload,
-        "text_idx": 0,
-        "targets": targets,
-        "t_idx": 0,
-        "delay_sec": delay_sec,
-        "speed_ms": int(round(delay_sec * 1000)),
-        "max_count": max_c,
-        "remaining_count": max_c,
-        "running": True,
-        "_last_ok_mono": time.monotonic(),
-        "heal_state": f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {max_c}" if max_c > 0 else ""),
-        "last_error": "",
-        "ok": 0,
-        "fail": 0,
-        "logs": [f"[{now_str()}] start ({mode}) | {delay_sec:g}s | count={max_c or '∞'}"],
+    function syncApiLabels() {
+      document.getElementById("apiUrlLabel").innerText = API_BASE;
+      document.getElementById("apiBaseInp").value = API_BASE;
     }
-    jobs.append(job)
-    save_jobs()
-    push_server_log("JOB", f"تسک #{job['id']} ({mode}) با فاصله {delay_sec:g}s شروع شد")
-    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور شروع شد."})
 
+    function saveApiBase() {
+      const val = document.getElementById("apiBaseInp").value.trim().replace(/\/+$/, "");
+      if (!val) return;
+      API_BASE = val;
+      localStorage.setItem("soroush_api_base", API_BASE);
+      syncApiLabels();
+      pollState();
+    }
 
-@app.route("/api/job_ctrl")
-def api_job_ctrl():
-    jid = (request.args.get("id") or "").strip()
-    act = (request.args.get("act") or "").strip()
-    for j in jobs:
-        if j["id"] == jid:
-            if act == "toggle":
-                if not j.get("running"):
-                    max_c = max(0, int(j.get("max_count") or 0))
-                    ok_c = max(0, int(j.get("ok") or 0))
-                    if max_c > 0 and ok_c >= max_c:
-                        j["max_count"] = ok_c + max_c
-                        j["remaining_count"] = max_c
-                    j_acc = j.get("acc_key") or resolve_acc_key("")
-                    if not is_acc_ready(j_acc):
-                        acc_obj = next((a for a in accounts if a.get("key") == j_acc), None)
-                        if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                            schedule_bg(connect_single_account(acc_obj, force_new=True))
-                    j["_last_ok_mono"] = time.monotonic()
-                j["running"] = not j.get("running", False)
-                d_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
-                rem = max(0, int(j.get("max_count") or 0) - int(j.get("ok") or 0)) if int(j.get("max_count") or 0) > 0 else 0
-                j["heal_state"] = (f"هر {d_sec:g} ثانیه" + (f" | باقی‌مانده: {rem}" if int(j.get("max_count") or 0) > 0 else "")) if j["running"] else "paused"
-                push_server_log("JOB", f"تسک #{jid}: {'فعال' if j['running'] else 'متوقف'}")
-            elif act == "delete":
-                jobs.remove(j)
-                push_server_log("JOB", f"تسک #{jid} حذف شد")
-            break
-    save_jobs()
-    return jsonify({"ok": True})
+    async function api(path, timeoutMs = 15000) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(API_BASE + path, { cache: "no-store", signal: ctrl.signal });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return await res.json();
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
+    function addTextField(containerId) {
+      const box = document.getElementById(containerId);
+      const ta = document.createElement("textarea");
+      ta.className = "txt-box";
+      ta.placeholder = "متن جدید را وارد کنید...";
+      box.appendChild(ta);
+    }
 
-@app.route("/api/clear_logs")
-def api_clear_logs():
-    server_logs.clear()
-    push_server_log("SYS", "ترمینال پاک شد")
-    return jsonify({"ok": True})
+    function collectTexts(containerId) {
+      return Array.from(document.querySelectorAll(`#${containerId} textarea`)).map(el => el.value.trim()).filter(Boolean);
+    }
 
+    function resetSingleFieldList(containerId, ph) {
+      document.getElementById(containerId).innerHTML = `<textarea class="txt-box" placeholder="${esc(ph)}"></textarea>`;
+    }
 
-@app.route("/api/state")
-def api_state():
-    cur_acc = get_active_account()
-    cur_key = cur_acc["key"] if cur_acc else ""
-    cur_ready = is_acc_ready(cur_key) if cur_key else False
-    cur_kicked = bool(cur_acc.get("kicked")) if cur_acc else False
-    cur_groups = groups_by_acc.get(cur_key, [])
+    function setMode(m) {
+      mode = m;
+      document.getElementById("tabSpam").className = "top-tab" + (m === "spam" ? " active" : "");
+      document.getElementById("tabForward").className = "top-tab" + (m === "forward" ? " active" : "");
+      document.getElementById("tabReply").className = "top-tab" + (m === "reply" ? " active" : "");
+      document.getElementById("spamSection").style.display = m === "spam" ? "block" : "none";
+      document.getElementById("forwardSection").style.display = m === "forward" ? "block" : "none";
+      document.getElementById("replySection").style.display = m === "reply" ? "block" : "none";
+    }
 
-    if cur_key and not cur_ready and not cur_kicked and (cur_acc.get("session") if cur_acc else ""):
-        schedule_bg(ensure_accounts_connected(force_health=False))
-    if cur_key and not cur_groups and cur_ready:
-        schedule_bg(refresh_groups(cur_key, force_alive=False))
+    function fillTargetInput(val) {
+      if (mode === "forward") document.getElementById("fwdTargetInp").value = val;
+      else if (mode === "spam") document.getElementById("spamTargetInp").value = val;
+      else if (mode === "reply") {
+        replyMeta.chat_id = val;
+        document.getElementById("replyChatId").innerText = val;
+        document.getElementById("replyPreview").style.display = "block";
+      }
+    }
 
-    acc_out = [
-        {
-            "key": a["key"],
-            "name": a["name"],
-            "phone": a["phone"],
-            "connected": is_acc_ready(a["key"]),
-            "kicked": bool(a.get("kicked")),
-            "active": a["key"] == cur_key,
+    async function sendPhone() {
+      const p = document.getElementById("phoneInp").value.trim();
+      if (!p) return;
+      const btn = document.getElementById("sendCodeBtn");
+      btn.disabled = true;
+      document.getElementById("authMsg").innerText = "در حال ارسال کد...";
+      try {
+        const out = await api("/api/send_phone?phone=" + encodeURIComponent(p), 20000);
+        document.getElementById("authMsg").innerText = out.auth_msg || out.msg || "";
+        if (out.ok !== false) {
+          document.getElementById("codeWrap").style.display = "block";
         }
-        for a in accounts
-    ]
+      } catch (e) {
+        document.getElementById("authMsg").innerText = "خطا در ارتباط با سرور: " + e.message;
+      } finally {
+        btn.disabled = false;
+        await pollState();
+      }
+    }
 
-    jobs_out = []
-    for j in jobs:
-        item = {k: v for k, v in j.items() if not k.startswith("_")}
-        max_c = max(0, int(item.get("max_count") or 0))
-        ok_c = max(0, int(item.get("ok") or 0))
-        d_sec = parse_delay_seconds(item.get("delay_sec"), item.get("speed_ms"))
-        item["delay_sec"] = d_sec
-        item["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
-        jobs_out.append(item)
+    async function verifyCode() {
+      const c = document.getElementById("codeInp").value.trim();
+      if (!c) return;
+      const btn = document.getElementById("verifyCodeBtn");
+      btn.disabled = true;
+      document.getElementById("authMsg").innerText = "در حال تایید کد...";
+      try {
+        const out = await api("/api/verify_code?code=" + encodeURIComponent(c), 20000);
+        document.getElementById("authMsg").innerText = out.auth_msg || out.msg || "";
+        if (out.ok) {
+          document.getElementById("codeInp").value = "";
+          document.getElementById("codeWrap").style.display = "none";
+        }
+      } catch (e) {
+        document.getElementById("authMsg").innerText = "خطا در تایید کد: " + e.message;
+      } finally {
+        btn.disabled = false;
+        await pollState();
+      }
+    }
 
-    return jsonify({
-        "ping": state["ping"],
-        "soroush_connected": cur_ready,
-        "kicked_out": cur_kicked,
-        "auth_msg": state["auth_msg"],
-        "event_seq": event_seq,
-        "event_notice": state["event_notice"],
-        "active_acc_key": cur_key,
-        "accounts": acc_out,
-        "groups": cur_groups,
-        "jobs": jobs_out,
-        "server_logs": list(server_logs),
-    })
+    async function switchAcc(key) {
+      await api("/api/switch_account?key=" + encodeURIComponent(key));
+      await pollState();
+    }
 
+    async function delAcc(idx) {
+      await api("/api/del_account?index=" + encodeURIComponent(idx));
+      await pollState();
+    }
 
-accounts[:] = load_sessions()
-g_cache = _read_json(GROUPS_CACHE_FILE, {})
-if isinstance(g_cache, dict):
-    groups_by_acc.update(g_cache)
-jobs[:] = load_jobs()
-push_server_log("SYS", f"سرور آماده (Flask + splusthon) | اکانت: {len(accounts)} | تسک: {len(jobs)}")
+    async function fetchChats(kind) {
+      const box = document.getElementById("chatsBox");
+      box.innerHTML = '<span class="small">در حال دریافت...</span>';
+      try {
+        const arr = await api(`/api/groups?acc_key=${encodeURIComponent(lastState.active_acc_key || "")}&kind=${encodeURIComponent(kind)}`);
+        if (!Array.isArray(arr) || !arr.length) {
+          box.innerHTML = '<span class="small">موردی یافت نشد</span>';
+          return;
+        }
+        box.innerHTML = arr.slice(0, 35).map(ch => {
+          const idVal = String(ch.id || "").replace(/'/g, "\\'");
+          const lbl = `${kind === "group" ? "[گروه]" : "[پی‌وی]"} ${ch.name || ch.id}`;
+          return `<button type="button" class="cbtn" onclick="fillTargetInput('${idVal}')">${esc(lbl)}</button>`;
+        }).join("");
+      } catch (e) {
+        box.innerHTML = '<span class="small">خطا در دریافت لیست</span>';
+      }
+    }
 
-Thread(target=start_bot_thread, daemon=True).start()
+    function resetSpamForm() {
+      document.getElementById("spamTargetInp").value = "";
+      resetSingleFieldList("spamTextsList", "متن را وارد کنید...");
+      document.getElementById("spamMaxInp").value = "10";
+      document.getElementById("spamMsg").innerText = "فرم آماده است.";
+    }
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=PORT, threaded=True)
+    function resetForwardForm() {
+      document.getElementById("fwdTargetInp").value = "";
+      document.getElementById("fwdLinkInp").value = "";
+      document.getElementById("fwdMsgText").value = "";
+      document.getElementById("fwdMaxInp").value = "0";
+      document.getElementById("fwdPreview").style.display = "none";
+      document.getElementById("fwdConfirmStatus").innerText = "";
+      fwdConfirmed = false;
+      fwdMeta = { chat_id: "", channel_name: "", msg_id: 0, text: "", link: "" };
+      document.getElementById("fwdMsg").innerText = "فرم آماده است.";
+    }
+
+    function resetReplyForm() {
+      document.getElementById("replyLinkInp").value = "";
+      document.getElementById("replySourceText").value = "";
+      document.getElementById("replyChatName").innerText = "-";
+      document.getElementById("replyChatId").innerText = "-";
+      document.getElementById("replyMsgId").innerText = "-";
+      document.getElementById("replyPreview").style.display = "none";
+      document.getElementById("replySourceStatus").innerText = "";
+      resetSingleFieldList("replyTextsList", "متن ریپلای را وارد کنید...");
+      document.getElementById("replyMaxInp").value = "0";
+      replyConfirmed = false;
+      replyMeta = { chat_id: "", channel_name: "", msg_id: 0, text: "", link: "" };
+      document.getElementById("replyMsg").innerText = "فرم آماده است.";
+    }
+
+    async function findFwdMsg() {
+      const link = document.getElementById("fwdLinkInp").value.trim();
+      if (!link) return;
+      fwdConfirmed = false;
+      document.getElementById("fwdConfirmStatus").innerText = "";
+      document.getElementById("fwdPreview").style.display = "block";
+      document.getElementById("fwdChatName").innerText = "در حال جستجو...";
+      const data = await api(`/api/fetch_msg?link=${encodeURIComponent(link)}&acc_key=${encodeURIComponent(lastState.active_acc_key || "")}`);
+      fwdMeta = { chat_id: data.chat_id || "", channel_name: data.channel_name || data.chat_id || "", msg_id: data.msg_id || 0, text: data.text || "", link: data.link || link };
+      document.getElementById("fwdChatName").innerText = fwdMeta.channel_name;
+      document.getElementById("fwdChatId").innerText = fwdMeta.chat_id;
+      document.getElementById("fwdMsgId").innerText = fwdMeta.msg_id;
+      document.getElementById("fwdMsgText").value = fwdMeta.text;
+      document.getElementById("fwdConfirmStatus").innerText = data.source_label || "";
+    }
+
+    function confirmFwdMsg() {
+      fwdMeta.text = document.getElementById("fwdMsgText").value.trim();
+      fwdConfirmed = true;
+      document.getElementById("fwdConfirmStatus").innerText = "تایید شد ✓";
+    }
+
+    async function findReplyMsg() {
+      const link = document.getElementById("replyLinkInp").value.trim();
+      if (!link) return;
+      replyConfirmed = false;
+      document.getElementById("replySourceStatus").innerText = "";
+      document.getElementById("replyPreview").style.display = "block";
+      document.getElementById("replyChatName").innerText = "در حال جستجو...";
+      const data = await api(`/api/fetch_msg?link=${encodeURIComponent(link)}&acc_key=${encodeURIComponent(lastState.active_acc_key || "")}`);
+      replyMeta = { chat_id: data.chat_id || "", channel_name: data.channel_name || data.chat_id || "", msg_id: data.msg_id || 0, text: data.text || "", link: data.link || link };
+      document.getElementById("replyChatName").innerText = replyMeta.channel_name;
+      document.getElementById("replyChatId").innerText = replyMeta.chat_id;
+      document.getElementById("replyMsgId").innerText = replyMeta.msg_id;
+      document.getElementById("replySourceText").value = replyMeta.text;
+      document.getElementById("replySourceStatus").innerText = data.source_label || "";
+    }
+
+    function confirmReplySource() {
+      replyMeta.text = document.getElementById("replySourceText").value.trim();
+      replyConfirmed = true;
+      document.getElementById("replySourceStatus").innerText = "تایید شد ✓";
+    }
+
+    async function addSpamJob() {
+      const msgEl = document.getElementById("spamMsg");
+      const target = document.getElementById("spamTargetInp").value.trim();
+      const delaySec = Math.max(0.05, Number(document.getElementById("spamSecInp").value || 1));
+      const maxCount = Math.max(0, Number(document.getElementById("spamMaxInp").value || 0));
+      const texts = collectTexts("spamTextsList");
+      if (!target || !texts.length) { msgEl.innerText = "مقصد و متن را وارد کنید."; return; }
+      const out = await api(`/api/add_job?mode=spam&acc_key=${encodeURIComponent(lastState.active_acc_key || "")}&targets=${encodeURIComponent(target)}&delay_sec=${encodeURIComponent(delaySec)}&max_count=${encodeURIComponent(maxCount)}&texts=${encodeURIComponent(JSON.stringify(texts))}`);
+      msgEl.innerText = out.msg || "ثبت شد.";
+      await pollState();
+    }
+
+    async function addForwardJob() {
+      const msgEl = document.getElementById("fwdMsg");
+      const target = document.getElementById("fwdTargetInp").value.trim();
+      const linkVal = document.getElementById("fwdLinkInp").value.trim();
+      const delaySec = Math.max(0.05, Number(document.getElementById("fwdSecInp").value || 1));
+      const maxCount = Math.max(0, Number(document.getElementById("fwdMaxInp").value || 0));
+      if (!target || !linkVal) { msgEl.innerText = "مقصد و لینک را وارد کنید."; return; }
+      if (!fwdConfirmed) { msgEl.innerText = "ابتدا پیام را پیدا و تایید کنید."; return; }
+      const payload = document.getElementById("fwdMsgText").value.trim() || fwdMeta.text || "";
+      const out = await api(`/api/add_job?mode=forward&acc_key=${encodeURIComponent(lastState.active_acc_key || "")}&targets=${encodeURIComponent(target)}&delay_sec=${encodeURIComponent(delaySec)}&max_count=${encodeURIComponent(maxCount)}&link=${encodeURIComponent(linkVal)}&source_chat=${encodeURIComponent(fwdMeta.chat_id)}&msg_id=${encodeURIComponent(fwdMeta.msg_id)}&payload=${encodeURIComponent(payload)}`);
+      msgEl.innerText = out.msg || "ثبت شد.";
+      await pollState();
+    }
+
+    async function addReplyJob() {
+      const msgEl = document.getElementById("replyMsg");
+      const linkVal = document.getElementById("replyLinkInp").value.trim();
+      const delaySec = Math.max(0.05, Number(document.getElementById("replySecInp").value || 1));
+      const maxCount = Math.max(0, Number(document.getElementById("replyMaxInp").value || 0));
+      const texts = collectTexts("replyTextsList");
+      if (!linkVal) { msgEl.innerText = "لینک پیام را وارد کنید."; return; }
+      if (!replyConfirmed) { msgEl.innerText = "ابتدا پیام را پیدا و تایید کنید."; return; }
+      if (!texts.length) { msgEl.innerText = "متن ریپلای را وارد کنید."; return; }
+      const out = await api(`/api/add_job?mode=reply&acc_key=${encodeURIComponent(lastState.active_acc_key || "")}&targets=${encodeURIComponent(replyMeta.chat_id)}&source_chat=${encodeURIComponent(replyMeta.chat_id)}&msg_id=${encodeURIComponent(replyMeta.msg_id)}&link=${encodeURIComponent(linkVal)}&delay_sec=${encodeURIComponent(delaySec)}&max_count=${encodeURIComponent(maxCount)}&texts=${encodeURIComponent(JSON.stringify(texts))}`);
+      msgEl.innerText = out.msg || "ثبت شد.";
+      await pollState();
+    }
+
+    async function ctrlJob(id, act) {
+      await api(`/api/job_ctrl?id=${encodeURIComponent(id)}&act=${encodeURIComponent(act)}`);
+      await pollState();
+    }
+
+    async function clearServerLogs() {
+      await api("/api/clear_logs");
+      await pollState();
+    }
+
+    function renderUI() {
+      const accs = Array.isArray(lastState.accounts) ? lastState.accounts : [];
+      const jobs = Array.isArray(lastState.jobs) ? lastState.jobs : [];
+      const logs = Array.isArray(lastState.server_logs) ? lastState.server_logs : [];
+
+      document.getElementById("pingVal").innerText = lastState.ping || "-";
+      document.getElementById("authMsg").innerText = lastState.auth_msg || "";
+      document.getElementById("runCnt").innerText = jobs.filter(j => j.running).length;
+      document.getElementById("okCnt").innerText = jobs.reduce((s, j) => s + (Number(j.ok) || 0), 0);
+      document.getElementById("replyCnt").innerText = jobs.filter(j => j.running && j.mode === "reply").length;
+
+      document.getElementById("accList").innerHTML = !accs.length
+        ? '<div class="small">اکانتی ثبت نشده است.</div>'
+        : accs.map((a, idx) => {
+            const isAct = a.active || a.key === lastState.active_acc_key;
+            return `<div class="item ${isAct ? "active-acc" : ""}">
+              <div class="row" style="justify-content:space-between; margin-top:0;">
+                <div><b>${esc(a.name || a.phone || a.key)}</b> <span class="small" dir="ltr">${esc(a.phone || "")}</span></div>
+                <div class="row" style="margin-top:0;">
+                  ${!isAct ? `<button type="button" class="mini btn-yellow" onclick="switchAcc('${esc(a.key)}')">انتخاب</button>` : `<span class="ok-txt" style="margin-top:0;">فعال</span>`}
+                  <button type="button" class="mini btn-red" onclick="delAcc(${idx})">حذف</button>
+                </div>
+              </div>
+            </div>`;
+          }).join("");
+
+      document.getElementById("jobsList").innerHTML = !jobs.length
+        ? '<div class="small">تسکی ثبت نشده است.</div>'
+        : jobs.map(j => {
+            const modeLabel = j.mode === "forward" ? "فوروارد" : (j.mode === "reply" ? "ریپلای" : "ارسال پیام");
+            const secVal = Number(j.delay_sec || 1);
+            const maxC = Number(j.max_count || 0);
+            const okC = Number(j.ok || 0);
+            const remC = maxC > 0 ? Math.max(0, maxC - okC) : null;
+            const countTxt = maxC > 0 ? ` | باقی‌مانده: <b>${remC}</b> از ${maxC}` : " | نامحدود";
+            return `<div class="item">
+              <div class="row" style="justify-content:space-between; margin-top:0;">
+                <div><b>#${esc(j.id)} [${modeLabel}]</b> — ${esc(j.acc_label || j.acc_key)}</div>
+                <div class="row" style="margin-top:0;">
+                  <button type="button" class="mini ${j.running ? "btn-warn" : "btn-yellow"}" onclick="ctrlJob('${esc(j.id)}','toggle')">${j.running ? "توقف" : "ادامه"}</button>
+                  <button type="button" class="mini btn-red" onclick="ctrlJob('${esc(j.id)}','delete')">حذف</button>
+                </div>
+              </div>
+              <div>مقصد: ${esc((j.targets || []).join(", "))} | هر <b>${secVal}</b> ثانیه${countTxt}</div>
+              <div>ارسال‌شده: ${okC} | خطا: ${j.fail || 0}</div>
+              <div class="small">${esc(j.last_error ? "تلاش مجدد: " + j.last_error : (j.heal_state || "فعال"))}</div>
+            </div>`;
+          }).join("");
+
+      const termEl = document.getElementById("serverTerminal");
+      if (logs.length) {
+        termEl.textContent = logs.join("\n");
+        termEl.scrollTop = termEl.scrollHeight;
+      }
+    }
+
+    async function pollState() {
+      if (isPolling) return;
+      isPolling = true;
+      try {
+        const t0 = performance.now();
+        const data = await api("/api/state", 8000);
+        const rtt = Math.max(1, Math.round(performance.now() - t0));
+        lastState = { ...lastState, ...data, ping: `${rtt} ms` };
+        document.getElementById("connDot").className = "dot on";
+        document.getElementById("connStatus").innerHTML = '<span id="connDot" class="dot on"></span>متصل به سرور';
+        renderUI();
+      } catch (e) {
+        document.getElementById("connDot").className = "dot";
+        document.getElementById("connStatus").innerHTML = '<span id="connDot" class="dot"></span>در حال تلاش مجدد...';
+      } finally {
+        isPolling = false;
+      }
+    }
+
+    syncApiLabels();
+    pollState();
+    setInterval(pollState, 1200);
+  </script>
+</body>
+</html>
+EOF
+
+git add . && git commit -m "Rebuild Soroush client and panel with reliable auth, send, forward, reply, and exact interval countdown" && git push -u origin main
