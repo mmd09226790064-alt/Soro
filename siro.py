@@ -788,106 +788,102 @@ async def execute_job_step(job, raw_target, text_payload):
     acc_key = job.get("acc_key") or resolve_acc_key("")
     lock = get_send_lock(acc_key)
 
-    async with asyncio.wait_for(lock.acquire(), timeout=8):
+    async with lock:
+        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+        c = get_acc_client(acc_key)
+        if not is_acc_ready(acc_key) or c is None:
+            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
+                await connect_single_account(acc_obj, force_new=True)
+                c = get_acc_client(acc_key)
+        if not is_acc_ready(acc_key) or c is None:
+            raise RuntimeError("اتصال مجدد در حال انجام است")
+
+        mode = job.get("mode") or "spam"
+        dst_cands = peer_candidates(raw_target)
+        if not dst_cands:
+            raise ValueError("مقصد نامعتبر است")
+
         try:
-            acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-            c = get_acc_client(acc_key)
-            if not is_acc_ready(acc_key) or c is None:
-                if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                    await connect_single_account(acc_obj, force_new=True)
-                    c = get_acc_client(acc_key)
-            if not is_acc_ready(acc_key) or c is None:
-                raise RuntimeError("اتصال مجدد در حال انجام است")
-
-            mode = job.get("mode") or "spam"
-            dst_cands = peer_candidates(raw_target)
-            if not dst_cands:
-                raise ValueError("مقصد نامعتبر است")
-
-            try:
-                if mode == "reply":
-                    reply_id = int(job.get("msg_id") or 0)
-                    if reply_id <= 0:
-                        raise ValueError("شناسه پیام ریپلای نامعتبر است")
-                    last_err = None
-                    for peer in dst_cands:
-                        for kw in ("reply_to", "reply_to_msg_id"):
-                            try:
-                                await maybe_await(c.send_message(peer, text_payload, **{kw: reply_id}), timeout=7)
-                                add_job_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_id})")
-                                return
-                            except TypeError as te:
-                                last_err = te
-                            except Exception as e:
-                                last_err = e
-                                if is_kicked_error(e):
-                                    raise
-                                break
-                        try:
-                            await maybe_await(c.send_message(peer, text_payload), timeout=7)
-                            add_job_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_id})")
-                            return
-                        except Exception as e2:
-                            last_err = e2
-                            if is_kicked_error(e2):
-                                raise
-                    raise last_err or RuntimeError("ریپلای ارسال نشد")
-
-                if mode == "forward":
-                    src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
-                    msg_id = int(job.get("msg_id") or 0)
-                    last_err = None
-                    if src_cands and msg_id > 0:
-                        for fn_name in ("forward_messages", "forward_message"):
-                            fn = getattr(c, fn_name, None)
-                            if not callable(fn):
-                                continue
-                            for dst_p in dst_cands:
-                                for src_p in src_cands:
-                                    for call_fn in (
-                                        lambda: fn(dst_p, msg_id, from_peer=src_p),
-                                        lambda: fn(dst_p, [msg_id], from_peer=src_p),
-                                    ):
-                                        try:
-                                            await maybe_await(call_fn(), timeout=7)
-                                            add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                                            return
-                                        except TypeError:
-                                            continue
-                                        except Exception as e:
-                                            last_err = e
-                                            if is_kicked_error(e):
-                                                raise
-                    if str(text_payload or "").strip():
-                        for dst_p in dst_cands:
-                            try:
-                                await maybe_await(c.send_message(dst_p, text_payload), timeout=7)
-                                add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                                return
-                            except Exception as e:
-                                last_err = e
-                                if is_kicked_error(e):
-                                    raise
-                    raise last_err or RuntimeError("فوروارد انجام نشد")
-
+            if mode == "reply":
+                reply_id = int(job.get("msg_id") or 0)
+                if reply_id <= 0:
+                    raise ValueError("شناسه پیام ریپلای نامعتبر است")
                 last_err = None
                 for peer in dst_cands:
+                    for kw in ("reply_to", "reply_to_msg_id"):
+                        try:
+                            await maybe_await(c.send_message(peer, text_payload, **{kw: reply_id}), timeout=7)
+                            add_job_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_id})")
+                            return
+                        except TypeError as te:
+                            last_err = te
+                        except Exception as e:
+                            last_err = e
+                            if is_kicked_error(e):
+                                raise
+                            break
                     try:
                         await maybe_await(c.send_message(peer, text_payload), timeout=7)
-                        add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
+                        add_job_log(job, f"REPLY OK -> {clean_target(raw_target)} (#{reply_id})")
                         return
-                    except Exception as e:
-                        last_err = e
-                        if is_kicked_error(e):
+                    except Exception as e2:
+                        last_err = e2
+                        if is_kicked_error(e2):
                             raise
-                raise last_err or RuntimeError("ارسال پیام ناموفق بود")
-            except Exception as send_err:
-                if not is_kicked_error(send_err) and acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                    await connect_single_account(acc_obj, force_new=True)
-                raise
-        finally:
-            if lock.locked():
-                lock.release()
+                raise last_err or RuntimeError("ریپلای ارسال نشد")
+
+            if mode == "forward":
+                src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
+                msg_id = int(job.get("msg_id") or 0)
+                last_err = None
+                if src_cands and msg_id > 0:
+                    for fn_name in ("forward_messages", "forward_message"):
+                        fn = getattr(c, fn_name, None)
+                        if not callable(fn):
+                            continue
+                        for dst_p in dst_cands:
+                            for src_p in src_cands:
+                                for call_fn in (
+                                    lambda: fn(dst_p, msg_id, from_peer=src_p),
+                                    lambda: fn(dst_p, [msg_id], from_peer=src_p),
+                                ):
+                                    try:
+                                        await maybe_await(call_fn(), timeout=7)
+                                        add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                                        return
+                                    except TypeError:
+                                        continue
+                                    except Exception as e:
+                                        last_err = e
+                                        if is_kicked_error(e):
+                                            raise
+                if str(text_payload or "").strip():
+                    for dst_p in dst_cands:
+                        try:
+                            await maybe_await(c.send_message(dst_p, text_payload), timeout=7)
+                            add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                            return
+                        except Exception as e:
+                            last_err = e
+                            if is_kicked_error(e):
+                                raise
+                raise last_err or RuntimeError("فوروارد انجام نشد")
+
+            last_err = None
+            for peer in dst_cands:
+                try:
+                    await maybe_await(c.send_message(peer, text_payload), timeout=7)
+                    add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
+                    return
+                except Exception as e:
+                    last_err = e
+                    if is_kicked_error(e):
+                        raise
+            raise last_err or RuntimeError("ارسال پیام ناموفق بود")
+        except Exception as send_err:
+            if not is_kicked_error(send_err) and acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
+                await connect_single_account(acc_obj, force_new=True)
+            raise
 
 
 async def run_job_worker(job):
@@ -987,7 +983,7 @@ async def supervisor():
             for j in list(jobs):
                 jid = j["id"]
                 delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
-                stall_limit = max(20.0, delay_sec * 6.0)
+                stall_limit = max(25.0, delay_sec * 8.0)
                 last_ok = float(j.get("_last_ok_mono") or now_m)
 
                 if j.get("running") and jid in active_tasks and (now_m - last_ok) > stall_limit:
