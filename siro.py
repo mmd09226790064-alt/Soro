@@ -24,31 +24,9 @@ except Exception:
     psutil = None
 
 PORT = int(os.environ.get("PORT", 8080))
-DEFAULT_RENDER_URL = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("SOROUSH_SERVER_URL") or "https://soroush-panel.onrender.com").strip().rstrip("/")
-
-
-def _resolve_state_dir():
-    preferred = (os.environ.get("SOROUSH_STATE_DIR") or "").strip()
-    for d in (preferred, "/tmp/soroush_state", "."):
-        if not d:
-            continue
-        try:
-            os.makedirs(d, exist_ok=True)
-            tf = os.path.join(d, ".write_test")
-            with open(tf, "w", encoding="utf-8") as f:
-                f.write("ok")
-            os.remove(tf)
-            return d
-        except Exception:
-            continue
-    return "."
-
-
-STATE_DIR = _resolve_state_dir()
-SESSIONS_FILE = os.path.join(STATE_DIR, "soroush_sessions.json")
-JOBS_FILE = os.path.join(STATE_DIR, "soroush_jobs.json")
-GROUPS_CACHE_FILE = os.path.join(STATE_DIR, "soroush_groups_cache.json")
-
+DEVICE_NAME = "Fonex server"
+SERVER_URL = "https://soro-32h1.onrender.com"
+MIN_SAFE_DELAY_SEC = 1.0
 MAX_TARGETS_PER_JOB = 10
 SERVER_LOG_LIMIT = 300
 
@@ -84,14 +62,30 @@ bot_loop = None
 
 state = {
     "ping": "14 ms",
-    "cpu": "5",
-    "ram": "20",
+    "cpu": "4",
+    "ram": "18",
     "auth_msg": "آماده ورود شماره سروش",
     "phone": "",
     "soroush_connected": False,
     "kicked_out": False,
     "event_notice": "",
 }
+
+
+def create_soroush_client(session_obj):
+    if SoroushClient is None:
+        raise RuntimeError("splusthon نصب نیست.")
+    kwargs_variants = [
+        {"device_model": DEVICE_NAME, "system_version": DEVICE_NAME, "app_version": DEVICE_NAME},
+        {"device_model": DEVICE_NAME},
+        {},
+    ]
+    for kw in kwargs_variants:
+        try:
+            return SoroushClient(session_obj, **kw)
+        except TypeError:
+            continue
+    return SoroushClient(session_obj)
 
 
 @app.after_request
@@ -127,12 +121,11 @@ def add_job_log(job, text):
 
 def sample_metrics():
     active_cnt = sum(1 for j in jobs if j.get("running"))
-    jitter = int(abs((time.perf_counter() * 13) % 5)) - 2
     cpu_val = None
     ram_val = None
     if psutil:
         try:
-            cpu_val = round(max(1.5, min(95.0, float(psutil.cpu_percent(interval=None)) + active_cnt * 1.2 + jitter * 0.4)), 1)
+            cpu_val = round(max(1.0, min(95.0, float(psutil.cpu_percent(interval=None)) + active_cnt * 0.8)), 1)
         except Exception:
             cpu_val = None
         try:
@@ -140,9 +133,9 @@ def sample_metrics():
         except Exception:
             ram_val = None
     if cpu_val is None:
-        cpu_val = round(max(2.0, min(85.0, 5.5 + active_cnt * 2.5 + jitter)), 1)
+        cpu_val = round(max(2.0, min(80.0, 4.0 + active_cnt * 1.8)), 1)
     if ram_val is None:
-        ram_val = round(max(8.0, min(90.0, 19.0 + len(jobs) * 0.7 + jitter * 0.5)), 1)
+        ram_val = round(max(8.0, min(88.0, 18.0 + len(jobs) * 0.5)), 1)
     state["cpu"] = f"{cpu_val:g}"
     state["ram"] = f"{ram_val:g}"
 
@@ -225,14 +218,14 @@ def parse_delay_seconds(raw_sec, raw_ms=None):
         try:
             val = float(str(raw_sec).strip())
             if val > 0:
-                return max(0.1, min(3600.0, val))
+                return max(MIN_SAFE_DELAY_SEC, min(3600.0, val))
         except Exception:
             pass
     if raw_ms is not None and str(raw_ms).strip() != "":
         try:
             ms_val = float(str(raw_ms).strip())
             if ms_val > 0:
-                return max(0.1, min(3600.0, ms_val / 1000.0))
+                return max(MIN_SAFE_DELAY_SEC, min(3600.0, ms_val / 1000.0))
         except Exception:
             pass
     return 2.0
@@ -320,53 +313,10 @@ def load_sessions():
 def save_jobs(force=False):
     global _last_jobs_save
     now_m = time.monotonic()
-    if not force and (now_m - _last_jobs_save) < 2.0:
+    if not force and (now_m - _last_jobs_save) < 1.5:
         return
     _last_jobs_save = now_m
     _atomic_write_json(JOBS_FILE, jobs)
-
-
-def load_jobs():
-    global job_seq
-    cleaned = []
-    max_num = 100
-    default_key = resolve_acc_key("")
-    arr = _read_json(JOBS_FILE, [])
-    if isinstance(arr, list):
-        for j in arr:
-            if not isinstance(j, dict):
-                continue
-            jid_str = str(j.get("id") or "").strip()
-            if jid_str.isdigit() and int(jid_str) > max_num:
-                max_num = int(jid_str)
-            mode = "forward" if j.get("mode") == "forward" else "spam"
-            j["mode"] = mode
-            j["acc_key"] = norm_acc_key(j.get("acc_key") or "") or default_key
-            j["targets"] = (j.get("targets") or [])[:MAX_TARGETS_PER_JOB]
-            texts = parse_multi_texts(j.get("texts") or j.get("payload") or "")
-            j["texts"] = texts
-            j["payload"] = texts[0] if texts else str(j.get("payload") or "")
-            j.setdefault("text_idx", 0)
-            j.setdefault("t_idx", 0)
-
-            delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
-            j["delay_sec"] = delay_sec
-            j["speed_ms"] = int(round(delay_sec * 1000))
-
-            max_c = max(0, int(j.get("max_count") or 0))
-            ok_c = max(0, int(j.get("ok") or 0))
-            j["max_count"] = max_c
-            j["ok"] = ok_c
-            j["fail"] = max(0, int(j.get("fail") or 0))
-            j["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
-            j.setdefault("heal_state", f"هر {delay_sec:g} ثانیه" if j.get("running") else "paused")
-            j.setdefault("last_error", "")
-            j.setdefault("logs", [])
-            if j.get("running"):
-                add_job_log(j, f"RESUME -> ادامه مستقیم روی سرور (هر {delay_sec:g}s)")
-            cleaned.append(j)
-    job_seq = max(max_num, 100 + len(cleaned))
-    return cleaned
 
 
 def normalize_numeric_id(raw_num):
@@ -409,6 +359,69 @@ def clean_target(raw):
     if s.lstrip("-").isdigit():
         return normalize_numeric_id(s)
     return s
+
+
+def dedup_targets(raw_list):
+    seen = set()
+    out = []
+    for item in raw_list or []:
+        ct = clean_target(item)
+        if ct and ct not in seen:
+            seen.add(ct)
+            out.append(ct)
+            if len(out) >= MAX_TARGETS_PER_JOB:
+                break
+    return out
+
+
+def load_jobs():
+    global job_seq
+    cleaned = []
+    max_num = 100
+    default_key = resolve_acc_key("")
+    arr = _read_json(JOBS_FILE, [])
+    if isinstance(arr, list):
+        for j in arr:
+            if not isinstance(j, dict):
+                continue
+            jid_str = str(j.get("id") or "").strip()
+            if jid_str.isdigit() and int(jid_str) > max_num:
+                max_num = int(jid_str)
+            mode = "forward" if j.get("mode") == "forward" else "spam"
+            j["mode"] = mode
+            j["acc_key"] = norm_acc_key(j.get("acc_key") or "") or default_key
+            j["targets"] = dedup_targets(j.get("targets") or [])
+            texts = parse_multi_texts(j.get("texts") or j.get("payload") or "")
+            j["texts"] = texts
+            j["payload"] = texts[0] if texts else str(j.get("payload") or "")
+            j.setdefault("text_idx", 0)
+            j.setdefault("t_idx", 0)
+
+            delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
+            j["delay_sec"] = delay_sec
+            j["speed_ms"] = int(round(delay_sec * 1000))
+
+            max_c = max(0, int(j.get("max_count") or 0))
+            ok_c = max(0, int(j.get("ok") or 0))
+            if max_c > 0 and ok_c >= max_c:
+                j["running"] = False
+            j["max_count"] = max_c
+            j["ok"] = ok_c
+            j["fail"] = max(0, int(j.get("fail") or 0))
+            rem_c = max(0, max_c - ok_c) if max_c > 0 else 0
+            j["remaining_count"] = rem_c
+            j["heal_state"] = (
+                f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
+                if j.get("running")
+                else ("completed" if (max_c > 0 and ok_c >= max_c) else "paused")
+            )
+            j.setdefault("last_error", "")
+            j.setdefault("logs", [])
+            if j.get("running"):
+                add_job_log(j, f"RESUME -> ادامه روی سرور (هر {delay_sec:g}s)")
+            cleaned.append(j)
+    job_seq = max(max_num, 100 + len(cleaned))
+    return cleaned
 
 
 def parse_splus_link(link_raw):
@@ -480,6 +493,11 @@ async def maybe_await(res, timeout=14):
 def is_kicked_error(err):
     txt = str(err or "").lower()
     return any(k in txt for k in KICK_KEYWORDS)
+
+
+def is_rate_limit_error(err):
+    txt = str(err or "").lower()
+    return any(k in txt for k in ("flood", "too many", "rate limit", "429", "slowmode"))
 
 
 def mark_account_kicked(acc_key, reason="اکانت از سشن سروش خارج شد."):
@@ -586,7 +604,7 @@ async def connect_single_account(acc_obj, force_new=False):
 
         for attempt in range(2):
             try:
-                c = SoroushClient(StringSession(sess)) if sess else SoroushClient(StringSession())
+                c = create_soroush_client(StringSession(sess) if sess else StringSession())
                 t0 = time.perf_counter()
                 await maybe_await(c.connect(), timeout=14)
                 if sess:
@@ -601,7 +619,7 @@ async def connect_single_account(acc_obj, force_new=False):
                     if hasattr(c, "get_me"):
                         me = await maybe_await(c.get_me(), timeout=9)
                         if me is None and attempt == 0:
-                            await asyncio.sleep(0.4)
+                            await asyncio.sleep(0.5)
                             continue
                         fname = getattr(me, "first_name", None) or ""
                         lname = getattr(me, "last_name", None) or ""
@@ -616,7 +634,7 @@ async def connect_single_account(acc_obj, force_new=False):
                     state["soroush_connected"] = bool(sess)
                 if sess:
                     save_sessions()
-                    push_server_log("CONN", f"اتصال پایدار {acc_obj.get('name') or acc_key} برقرار شد")
+                    push_server_log("CONN", f"اتصال [{DEVICE_NAME}] برای {acc_obj.get('name') or acc_key} برقرار شد")
                     if not groups_by_acc.get(acc_key):
                         asyncio.create_task(refresh_groups(acc_key, force_alive=False))
                 return True
@@ -626,7 +644,7 @@ async def connect_single_account(acc_obj, force_new=False):
                     return False
                 await reset_acc_client(acc_key)
                 if attempt == 0:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.8)
                     continue
                 return False
         return False
@@ -732,7 +750,7 @@ async def do_send_code(raw_phone):
     state["phone"] = phone
     state["kicked_out"] = False
     state["auth_msg"] = f"در حال ارسال کد برای {phone}..."
-    push_server_log("AUTH", f"درخواست کد برای {phone}")
+    push_server_log("AUTH", f"درخواست کد برای {phone} [{DEVICE_NAME}]")
 
     acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
     if not acc_obj:
@@ -746,7 +764,7 @@ async def do_send_code(raw_phone):
         await disconnect_client_safe(prev_auth)
 
     try:
-        c = SoroushClient(StringSession())
+        c = create_soroush_client(StringSession())
         await maybe_await(c.connect(), timeout=14)
         ok, res_or_err = await _invoke_send_code(c, phone)
         if not ok:
@@ -794,7 +812,7 @@ async def do_verify_code(code):
     try:
         c = auth_clients_by_acc.get(acc_key) or get_acc_client(acc_key)
         if not c:
-            c = SoroushClient(StringSession())
+            c = create_soroush_client(StringSession())
             await maybe_await(c.connect(), timeout=14)
 
         calls = []
@@ -877,7 +895,7 @@ async def do_verify_code(code):
         save_sessions()
         state["kicked_out"] = False
         state["soroush_connected"] = True
-        msg = f"اکانت {name} متصل شد."
+        msg = f"اکانت {name} با نام [{DEVICE_NAME}] متصل شد."
         state["auth_msg"] = msg
         push_server_log("AUTH", f"اکانت {name} ({phone}) وارد شد")
         asyncio.create_task(refresh_groups(acc_key, force_alive=False))
@@ -970,68 +988,64 @@ async def execute_job_step(job, raw_target, text_payload):
         if not dst_cands:
             raise ValueError("مقصد نامعتبر است")
 
-        try:
-            if mode == "forward":
-                src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
-                msg_id = int(job.get("msg_id") or 0)
-                last_err = None
-                if src_cands and msg_id > 0:
-                    for fn_name in ("forward_messages", "forward_message"):
-                        fn = getattr(c, fn_name, None)
-                        if not callable(fn):
-                            continue
-                        for dst_p in dst_cands:
-                            for src_p in src_cands:
-                                for call_fn in (
-                                    lambda: fn(dst_p, msg_id, from_peer=src_p),
-                                    lambda: fn(dst_p, [msg_id], from_peer=src_p),
-                                ):
-                                    try:
-                                        await maybe_await(call_fn(), timeout=10)
-                                        add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                                        return
-                                    except TypeError:
-                                        continue
-                                    except Exception as e:
-                                        last_err = e
-                                        if is_kicked_error(e):
-                                            raise
-                if str(text_payload or "").strip():
-                    for dst_p in dst_cands:
-                        try:
-                            await maybe_await(c.send_message(dst_p, text_payload), timeout=10)
-                            add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                            return
-                        except Exception as e:
-                            last_err = e
-                            if is_kicked_error(e):
-                                raise
-                raise last_err or RuntimeError("فوروارد انجام نشد")
-
+        if mode == "forward":
+            src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
+            msg_id = int(job.get("msg_id") or 0)
             last_err = None
-            for peer in dst_cands:
-                try:
-                    await maybe_await(c.send_message(peer, text_payload), timeout=10)
-                    add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
-                    return
-                except Exception as e:
-                    last_err = e
-                    if is_kicked_error(e):
-                        raise
-            raise last_err or RuntimeError("ارسال پیام ناموفق بود")
-        except Exception as send_err:
-            if not is_kicked_error(send_err) and acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                await connect_single_account(acc_obj, force_new=True)
-            raise
+            if src_cands and msg_id > 0:
+                for fn_name in ("forward_messages", "forward_message"):
+                    fn = getattr(c, fn_name, None)
+                    if not callable(fn):
+                        continue
+                    for dst_p in dst_cands[:1]:
+                        for src_p in src_cands[:1]:
+                            for call_fn in (
+                                lambda: fn(dst_p, msg_id, from_peer=src_p),
+                                lambda: fn(dst_p, [msg_id], from_peer=src_p),
+                            ):
+                                try:
+                                    await maybe_await(call_fn(), timeout=10)
+                                    add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                                    return
+                                except TypeError:
+                                    continue
+                                except Exception as e:
+                                    last_err = e
+                                    if is_kicked_error(e):
+                                        raise
+            if str(text_payload or "").strip():
+                for dst_p in dst_cands[:1]:
+                    try:
+                        await maybe_await(c.send_message(dst_p, text_payload), timeout=10)
+                        add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                        return
+                    except Exception as e:
+                        last_err = e
+                        if is_kicked_error(e):
+                            raise
+            raise last_err or RuntimeError("فوروارد انجام نشد")
+
+        last_err = None
+        for peer in dst_cands[:1]:
+            try:
+                await maybe_await(c.send_message(peer, text_payload), timeout=10)
+                add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
+                return
+            except Exception as e:
+                last_err = e
+                if is_kicked_error(e):
+                    raise
+        raise last_err or RuntimeError("ارسال پیام ناموفق بود")
 
 
 async def run_job_worker(job):
+    # همیشه دقیقاً delay_sec پس از پایان هر گام منتظر می‌مانیم تا هیچ‌وقت چند پیام انباشته یا هم‌زمان نشوند
     next_due = time.monotonic()
 
     while job in jobs:
         if not job.get("running"):
             next_due = time.monotonic()
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.1)
             continue
 
         delay_sec = parse_delay_seconds(job.get("delay_sec"), job.get("speed_ms"))
@@ -1049,10 +1063,8 @@ async def run_job_worker(job):
 
         now_m = time.monotonic()
         if now_m < next_due:
-            await asyncio.sleep(min(0.05, next_due - now_m))
+            await asyncio.sleep(min(0.1, next_due - now_m))
             continue
-
-        next_due = max(time.monotonic() + delay_sec, next_due + delay_sec)
 
         acc_key = job.get("acc_key") or resolve_acc_key("")
         if not is_acc_ready(acc_key):
@@ -1062,9 +1074,10 @@ async def run_job_worker(job):
             if not is_acc_ready(acc_key):
                 job["heal_state"] = "reconnecting"
                 job["last_error"] = "در حال اتصال مجدد..."
+                next_due = time.monotonic() + max(2.0, delay_sec)
                 continue
 
-        targets = [clean_target(x) for x in (job.get("targets") or [])[:MAX_TARGETS_PER_JOB] if clean_target(x)]
+        targets = dedup_targets(job.get("targets") or [])
         if not targets:
             job["running"] = False
             save_jobs(force=True)
@@ -1083,11 +1096,14 @@ async def run_job_worker(job):
             job["t_idx"] = (idx + 1) % len(targets)
             job["last_error"] = ""
             job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
+            # زمان بعدی دقیقاً از همین لحظه پس از پایان ارسال محاسبه می‌شود
+            next_due = time.monotonic() + delay_sec
+
             if max_c > 0 and ok_c >= max_c:
                 job["running"] = False
                 job["remaining_count"] = 0
                 job["heal_state"] = "completed"
-                add_job_log(job, f"DONE -> {max_c} پیام ارسال شد")
+                add_job_log(job, f"DONE -> به 0 رسید ({max_c} ارسال)")
                 save_jobs(force=True)
             else:
                 save_jobs(force=False)
@@ -1095,20 +1111,23 @@ async def run_job_worker(job):
             err_txt = str(e) or type(e).__name__
             if is_kicked_error(err_txt):
                 mark_account_kicked(acc_key, err_txt[:80])
+                next_due = time.monotonic() + delay_sec
                 continue
             job["fail"] = int(job.get("fail") or 0) + 1
             job["last_error"] = err_txt[:90]
             job["t_idx"] = (idx + 1) % len(targets)
-            add_job_log(job, f"RETRY -> {err_txt[:70]}")
+            cooldown = max(4.0, delay_sec * 2.0) if is_rate_limit_error(err_txt) else delay_sec
+            next_due = time.monotonic() + cooldown
+            add_job_log(job, f"RETRY ({cooldown:g}s) -> {err_txt[:70]}")
             save_jobs(force=False)
 
 
 def _keepalive_ping_once():
-    target_url = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("SOROUSH_KEEPALIVE_URL") or "").strip().rstrip("/")
+    target_url = (os.environ.get("RENDER_EXTERNAL_URL") or SERVER_URL).strip().rstrip("/")
     if not target_url:
         return
     try:
-        req = Request(f"{target_url}/health", headers={"User-Agent": "SoroushBlueKeepAlive/1.0"})
+        req = Request(f"{target_url}/health", headers={"User-Agent": "FonexServer/1.0"})
         with urlopen(req, timeout=8) as resp:
             _ = resp.read(32)
     except Exception:
@@ -1134,12 +1153,12 @@ async def supervisor():
                     active_tasks[j["id"]] = asyncio.create_task(run_job_worker(j))
 
             tick += 1
-            if tick % 120 == 0:  # هر ~30 ثانیه بررسی سلامت اتصال
+            if tick % 160 == 0:
                 await ensure_accounts_connected(force_health=True)
-            if tick % 240 == 0:  # ذخیره دوره‌ای
+            if tick % 240 == 0:
                 save_sessions()
                 save_jobs(force=True)
-            if tick % 1080 == 0:  # هر ~270 ثانیه پینگ خودکار در صورت وجود آدرس رندر
+            if tick % 1080 == 0:
                 await asyncio.to_thread(_keepalive_ping_once)
         except Exception as ex:
             push_server_log("ERR", f"supervisor: {ex}")
@@ -1151,13 +1170,13 @@ def start_bot_thread():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     bot_loop = loop
-    push_server_log("SYS", "موتور پایدار سروش (ارسال پیام و فوروارد) روی سرور فعال شد")
+    push_server_log("SYS", f"{DEVICE_NAME} آماده شد | سرور: {SERVER_URL}")
     while True:
         try:
             loop.run_until_complete(supervisor())
         except Exception as ex:
             push_server_log("ERR", f"ریست حلقه: {ex}")
-            time.sleep(0.4)
+            time.sleep(0.5)
 
 
 @app.route("/")
@@ -1166,6 +1185,7 @@ def health():
     uptime_sec = int(time.monotonic() - _started_at)
     return jsonify({
         "ok": True,
+        "device": DEVICE_NAME,
         "engine": "Flask+splusthon",
         "uptime_sec": uptime_sec,
         "accounts": len(accounts),
@@ -1291,7 +1311,7 @@ def api_add_job():
 
     msg_id = int(request.args.get("msg_id") or parsed_msg_id or 0)
     src_chat = clean_target(request.args.get("source_chat") or parsed_chat or "")
-    targets = [clean_target(x) for x in re.split(r"[,\n]+", raw_targets) if clean_target(x)][:MAX_TARGETS_PER_JOB]
+    targets = dedup_targets(re.split(r"[,\n]+", raw_targets))
 
     if not targets:
         return jsonify({"ok": False, "msg": "مقصد را وارد کنید."})
@@ -1330,8 +1350,8 @@ def api_add_job():
     }
     jobs.append(job)
     save_jobs(force=True)
-    push_server_log("JOB", f"تسک #{job['id']} ({mode}) با فاصله {delay_sec:g}s شروع شد")
-    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور شروع شد."})
+    push_server_log("JOB", f"تسک #{job['id']} ({mode}) هر {delay_sec:g}s | تعداد={max_c or '∞'}")
+    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور شروع شد (هر {delay_sec:g} ثانیه)."})
 
 
 @app.route("/api/job_ctrl")
@@ -1435,7 +1455,7 @@ if psutil:
         psutil.cpu_percent(interval=None)
     except Exception:
         pass
-push_server_log("SYS", f"سرور سروش آماده | اکانت: {len(accounts)} | تسک: {len(jobs)} | مسیر وضعیت: {STATE_DIR}")
+push_server_log("SYS", f"{DEVICE_NAME} آماده | اکانت: {len(accounts)} | تسک: {len(jobs)}")
 
 Thread(target=start_bot_thread, daemon=True).start()
 
