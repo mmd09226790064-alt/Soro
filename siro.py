@@ -35,6 +35,8 @@ GROUPS_CACHE_FILE = os.path.join(STATE_DIR, "groups_cache.json")
 
 MIN_SAFE_DELAY_SEC = 1.0
 MAX_TARGETS_PER_JOB = 10
+MAX_JOB_LIFETIME_SEC = 30 * 24 * 3600  # فیکس 1 ماه (30 روز)
+KEEPALIVE_INTERVAL_SEC = 300  # هر 5 دقیقه
 SERVER_LOG_LIMIT = 300
 
 KICK_KEYWORDS = (
@@ -64,6 +66,7 @@ server_logs = deque(maxlen=SERVER_LOG_LIMIT)
 job_seq = 100
 event_seq = 1
 _last_jobs_save = 0.0
+_last_ping_at = 0.0
 _started_at = time.monotonic()
 bot_loop = None
 
@@ -381,11 +384,17 @@ def dedup_targets(raw_list):
     return out
 
 
+def is_job_expired(job):
+    exp_ts = float(job.get("expires_at_ts") or 0)
+    return exp_ts > 0 and time.time() >= exp_ts
+
+
 def load_jobs():
     global job_seq
     cleaned = []
     max_num = 100
     default_key = resolve_acc_key("")
+    now_wall = time.time()
     arr = _read_json(JOBS_FILE, [])
     if isinstance(arr, list):
         for j in arr:
@@ -405,8 +414,13 @@ def load_jobs():
             texts = parse_multi_texts(j.get("texts") or j.get("payload") or "")
             j["texts"] = texts
             j["payload"] = texts[0] if texts else str(j.get("payload") or "")
-            j.setdefault("text_idx", 0)
-            j.setdefault("t_idx", 0)
+            j["text_idx"] = max(0, int(j.get("text_idx") or 0))
+            j["t_idx"] = max(0, int(j.get("t_idx") or 0))
+
+            started_ts = float(j.get("started_at_ts") or now_wall)
+            expires_ts = float(j.get("expires_at_ts") or (started_ts + MAX_JOB_LIFETIME_SEC))
+            j["started_at_ts"] = started_ts
+            j["expires_at_ts"] = expires_ts
 
             delay_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
             j["delay_sec"] = delay_sec
@@ -414,22 +428,28 @@ def load_jobs():
 
             max_c = max(0, int(j.get("max_count") or 0))
             ok_c = max(0, int(j.get("ok") or 0))
-            if max_c > 0 and ok_c >= max_c:
+            if now_wall >= expires_ts:
                 j["running"] = False
+                j["heal_state"] = "expired (1 month)"
+            elif max_c > 0 and ok_c >= max_c:
+                j["running"] = False
+                j["heal_state"] = "completed"
+            else:
+                rem_c = max(0, max_c - ok_c) if max_c > 0 else 0
+                j["remaining_count"] = rem_c
+                j["heal_state"] = (
+                    f"هر {delay_sec:g} ثانیه (تا 1 ماه)" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
+                    if j.get("running")
+                    else "paused"
+                )
             j["max_count"] = max_c
             j["ok"] = ok_c
             j["fail"] = max(0, int(j.get("fail") or 0))
-            rem_c = max(0, max_c - ok_c) if max_c > 0 else 0
-            j["remaining_count"] = rem_c
-            j["heal_state"] = (
-                f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
-                if j.get("running")
-                else ("completed" if (max_c > 0 and ok_c >= max_c) else "paused")
-            )
-            j.setdefault("last_error", "")
+            j["remaining_count"] = max(0, max_c - ok_c) if max_c > 0 else 0
+            j["last_error"] = ""
             j.setdefault("logs", [])
             if j.get("running"):
-                add_job_log(j, f"RESUME -> ادامه روی سرور (هر {delay_sec:g}s)")
+                add_job_log(j, f"RESUME -> ادامه روی سرور (هر {delay_sec:g}s | سقف 1 ماه)")
             cleaned.append(j)
     job_seq = max(max_num, 100 + len(cleaned))
     return cleaned
@@ -594,11 +614,16 @@ def pick_next_job_text(job):
     texts = parse_multi_texts(job.get("texts") or job.get("payload") or "")
     if not texts:
         return str(job.get("payload") or "")
-    idx = int(job.get("text_idx") or 0) % len(texts)
-    chosen = texts[idx]
-    job["text_idx"] = (idx + 1) % len(texts)
-    job["payload"] = chosen
-    return chosen
+    try:
+        idx = int(job.get("text_idx") or 0) % len(texts)
+        chosen = texts[idx]
+        job["text_idx"] = (idx + 1) % len(texts)
+        job["payload"] = chosen
+        return chosen
+    except Exception:
+        job["text_idx"] = 0
+        job["payload"] = texts[0]
+        return texts[0]
 
 
 def classify_dialog(d, entity):
@@ -985,7 +1010,7 @@ async def lookup_message_in_account(acc_key, link_raw):
                 try:
                     res = await maybe_await(c.get_messages(peer, ids=int(msg_id)), timeout=8)
                     if res is not None:
-                        item = res[0] if isinstance(res, (list, tuple)) and res else res
+                        item = res[0] if isinstance(res, (list, tuple)) and len(res) > 0 else res
                         found_text = extract_msg_text(item)
                         resolved_chat = str(peer)
                         if found_text:
@@ -1025,64 +1050,64 @@ async def execute_job_step(job, raw_target, text_payload):
         dst_cands = peer_candidates(raw_target)
         if not dst_cands:
             raise ValueError("مقصد نامعتبر است")
+        dst_p = dst_cands[0]
 
         if mode == "forward":
             src_cands = peer_candidates(job.get("source_chat")) if job.get("source_chat") else []
             msg_id = int(job.get("msg_id") or 0)
             last_err = None
             if src_cands and msg_id > 0:
+                src_p = src_cands[0]
                 for fn_name in ("forward_messages", "forward_message"):
                     fn = getattr(c, fn_name, None)
                     if not callable(fn):
                         continue
-                    for dst_p in dst_cands[:1]:
-                        for src_p in src_cands[:1]:
-                            for call_fn in (
-                                lambda: fn(dst_p, msg_id, from_peer=src_p),
-                                lambda: fn(dst_p, [msg_id], from_peer=src_p),
-                            ):
-                                try:
-                                    await maybe_await(call_fn(), timeout=10)
-                                    add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                                    return
-                                except TypeError:
-                                    continue
-                                except Exception as e:
-                                    last_err = e
-                                    if is_kicked_error(e):
-                                        raise
+                    for call_fn in (
+                        lambda: fn(dst_p, msg_id, from_peer=src_p),
+                        lambda: fn(dst_p, [msg_id], from_peer=src_p),
+                    ):
+                        try:
+                            await maybe_await(call_fn(), timeout=10)
+                            add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                            return
+                        except TypeError:
+                            continue
+                        except Exception as e:
+                            last_err = e
+                            if is_kicked_error(e):
+                                raise
             if str(text_payload or "").strip():
-                for dst_p in dst_cands[:1]:
-                    try:
-                        await maybe_await(c.send_message(dst_p, text_payload), timeout=10)
-                        add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
-                        return
-                    except Exception as e:
-                        last_err = e
-                        if is_kicked_error(e):
-                            raise
+                try:
+                    await maybe_await(c.send_message(dst_p, str(text_payload)), timeout=10)
+                    add_job_log(job, f"FWD OK -> {clean_target(raw_target)} (#{msg_id})")
+                    return
+                except Exception as e:
+                    last_err = e
+                    if is_kicked_error(e):
+                        raise
             raise last_err or RuntimeError("فوروارد انجام نشد")
 
-        last_err = None
-        for peer in dst_cands[:1]:
-            try:
-                await maybe_await(c.send_message(peer, text_payload), timeout=10)
-                add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
-                return
-            except Exception as e:
-                last_err = e
-                if is_kicked_error(e):
-                    raise
-        raise last_err or RuntimeError("ارسال پیام ناموفق بود")
+        if not str(text_payload or "").strip():
+            raise ValueError("متن پیام خالی است")
+        await maybe_await(c.send_message(dst_p, str(text_payload)), timeout=10)
+        add_job_log(job, f"SEND OK -> {clean_target(raw_target)}")
 
 
 async def run_job_worker(job):
     next_due = time.monotonic()
 
     while job in jobs:
+        if is_job_expired(job):
+            job["running"] = False
+            job["remaining_count"] = 0
+            job["heal_state"] = "expired (1 month)"
+            add_job_log(job, "EXPIRED -> مهلت 1 ماهه تسک به پایان رسید")
+            save_jobs(force=True)
+            break
+
         if not job.get("running"):
             next_due = time.monotonic()
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.15)
             continue
 
         acc_key = job.get("acc_key") or ""
@@ -1108,7 +1133,7 @@ async def run_job_worker(job):
 
         now_m = time.monotonic()
         if now_m < next_due:
-            await asyncio.sleep(min(0.1, next_due - now_m))
+            await asyncio.sleep(min(0.15, next_due - now_m))
             continue
 
         if not is_acc_ready(acc_key):
@@ -1127,8 +1152,13 @@ async def run_job_worker(job):
             save_jobs(force=True)
             continue
 
-        idx = int(job.get("t_idx") or 0) % len(targets)
-        target = targets[idx]
+        try:
+            idx = max(0, int(job.get("t_idx") or 0)) % len(targets)
+            target = targets[idx]
+        except Exception:
+            idx = 0
+            target = targets[0]
+
         chosen_text = pick_next_job_text(job)
 
         try:
@@ -1139,7 +1169,7 @@ async def run_job_worker(job):
             job["remaining_count"] = rem_c
             job["t_idx"] = (idx + 1) % len(targets)
             job["last_error"] = ""
-            job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
+            job["heal_state"] = f"هر {delay_sec:g} ثانیه (تا 1 ماه)" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
             next_due = time.monotonic() + delay_sec
 
             if max_c > 0 and ok_c >= max_c:
@@ -1151,11 +1181,16 @@ async def run_job_worker(job):
             else:
                 save_jobs(force=False)
         except Exception as e:
-            err_txt = str(e) or type(e).__name__
+            err_txt = (str(e) or type(e).__name__).strip()
             if is_kicked_error(err_txt):
                 mark_account_kicked(acc_key, err_txt[:80])
                 next_due = time.monotonic() + delay_sec
                 continue
+            if "list index out of range" in err_txt.lower():
+                # بازسازی اتصال در صورت خطای ایندکس داخلی کلاینت و ادامه بدون توقف
+                acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+                if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
+                    await connect_single_account(acc_obj, force_new=True)
             job["fail"] = int(job.get("fail") or 0) + 1
             job["last_error"] = err_txt[:90]
             job["t_idx"] = (idx + 1) % len(targets)
@@ -1166,6 +1201,11 @@ async def run_job_worker(job):
 
 
 def _keepalive_ping_once():
+    global _last_ping_at
+    now_m = time.monotonic()
+    if _last_ping_at > 0 and (now_m - _last_ping_at) < (KEEPALIVE_INTERVAL_SEC - 10):
+        return
+    _last_ping_at = now_m
     target_url = (os.environ.get("RENDER_EXTERNAL_URL") or SERVER_URL).strip().rstrip("/")
     if not target_url:
         return
@@ -1187,6 +1227,14 @@ async def supervisor():
 
     while True:
         try:
+            for j in list(jobs):
+                if j.get("running") and is_job_expired(j):
+                    j["running"] = False
+                    j["remaining_count"] = 0
+                    j["heal_state"] = "expired (1 month)"
+                    add_job_log(j, "EXPIRED -> مهلت 1 ماهه تسک به پایان رسید")
+                    save_jobs(force=True)
+
             current_ids = {j["id"] for j in jobs}
             for jid in list(active_tasks.keys()):
                 if jid not in current_ids or active_tasks[jid].done():
@@ -1201,7 +1249,7 @@ async def supervisor():
             if tick % 240 == 0:
                 save_sessions()
                 save_jobs(force=True)
-            if tick % 1080 == 0:
+            if tick % 1200 == 0:  # هر ~300 ثانیه (5 دقیقه)
                 await asyncio.to_thread(_keepalive_ping_once)
         except Exception as ex:
             push_server_log("ERR", f"supervisor: {ex}")
@@ -1213,7 +1261,7 @@ def start_bot_thread():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     bot_loop = loop
-    push_server_log("SYS", f"{DEVICE_NAME} آماده شد | سرور: {SERVER_URL}")
+    push_server_log("SYS", f"{DEVICE_NAME} آماده شد (سقف اجرا: 1 ماه) | {SERVER_URL}")
     while True:
         try:
             loop.run_until_complete(supervisor())
@@ -1403,6 +1451,7 @@ def api_add_job():
     job_seq += 1
     delay_sec = parse_delay_seconds(request.args.get("delay_sec"), request.args.get("speed_ms"))
     max_c = max(0, int(request.args.get("max_count") or 0))
+    now_wall = time.time()
 
     job = {
         "id": str(job_seq),
@@ -1419,19 +1468,21 @@ def api_add_job():
         "t_idx": 0,
         "delay_sec": delay_sec,
         "speed_ms": int(round(delay_sec * 1000)),
+        "started_at_ts": now_wall,
+        "expires_at_ts": now_wall + MAX_JOB_LIFETIME_SEC,
         "max_count": max_c,
         "remaining_count": max_c,
         "running": True,
-        "heal_state": f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {max_c}" if max_c > 0 else ""),
+        "heal_state": f"هر {delay_sec:g} ثانیه (تا 1 ماه)" + (f" | باقی‌مانده: {max_c}" if max_c > 0 else ""),
         "last_error": "",
         "ok": 0,
         "fail": 0,
-        "logs": [f"[{now_str()}] start ({mode}) [{get_acc_label(acc_key)}] | {delay_sec:g}s | count={max_c or '∞'}"],
+        "logs": [f"[{now_str()}] start ({mode}) [{get_acc_label(acc_key)}] | {delay_sec:g}s | 1 month"],
     }
     jobs.append(job)
     save_jobs(force=True)
-    push_server_log("JOB", f"تسک #{job['id']} ({mode}) روی {get_acc_label(acc_key)} | هر {delay_sec:g}s")
-    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی اکانت {get_acc_label(acc_key)} شروع شد."})
+    push_server_log("JOB", f"تسک #{job['id']} ({mode}) روی {get_acc_label(acc_key)} | هر {delay_sec:g}s (تا 1 ماه)")
+    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور شروع شد (تا 1 ماه پایدار)."})
 
 
 @app.route("/api/job_ctrl")
@@ -1442,6 +1493,10 @@ def api_job_ctrl():
         if j["id"] == jid:
             if act == "toggle":
                 if not j.get("running"):
+                    now_wall = time.time()
+                    if is_job_expired(j):
+                        j["started_at_ts"] = now_wall
+                        j["expires_at_ts"] = now_wall + MAX_JOB_LIFETIME_SEC
                     max_c = max(0, int(j.get("max_count") or 0))
                     ok_c = max(0, int(j.get("ok") or 0))
                     if max_c > 0 and ok_c >= max_c:
@@ -1455,7 +1510,7 @@ def api_job_ctrl():
                 j["running"] = not j.get("running", False)
                 d_sec = parse_delay_seconds(j.get("delay_sec"), j.get("speed_ms"))
                 rem = max(0, int(j.get("max_count") or 0) - int(j.get("ok") or 0)) if int(j.get("max_count") or 0) > 0 else 0
-                j["heal_state"] = (f"هر {d_sec:g} ثانیه" + (f" | باقی‌مانده: {rem}" if int(j.get("max_count") or 0) > 0 else "")) if j["running"] else "paused"
+                j["heal_state"] = (f"هر {d_sec:g} ثانیه (تا 1 ماه)" + (f" | باقی‌مانده: {rem}" if int(j.get("max_count") or 0) > 0 else "")) if j["running"] else "paused"
                 push_server_log("JOB", f"تسک #{jid}: {'فعال' if j['running'] else 'متوقف'}")
             elif act == "delete":
                 jobs.remove(j)
