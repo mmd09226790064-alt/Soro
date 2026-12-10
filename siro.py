@@ -26,6 +26,13 @@ except Exception:
 PORT = int(os.environ.get("PORT", 8080))
 DEVICE_NAME = "Fonex server"
 SERVER_URL = "https://soro-32h1.onrender.com"
+STATE_DIR = (os.environ.get("SOROUSH_STATE_DIR") or "/tmp/soroush_state").strip() or "/tmp/soroush_state"
+os.makedirs(STATE_DIR, exist_ok=True)
+
+SESSIONS_FILE = os.path.join(STATE_DIR, "sessions.json")
+JOBS_FILE = os.path.join(STATE_DIR, "jobs.json")
+GROUPS_CACHE_FILE = os.path.join(STATE_DIR, "groups_cache.json")
+
 MIN_SAFE_DELAY_SEC = 1.0
 MAX_TARGETS_PER_JOB = 10
 SERVER_LOG_LIMIT = 300
@@ -175,6 +182,7 @@ def get_active_account():
     if accounts:
         active_acc_key = accounts[0]["key"]
         return accounts[0]
+    active_acc_key = ""
     return None
 
 
@@ -184,9 +192,8 @@ def resolve_acc_key(raw_key=""):
         for a in accounts:
             if a.get("key") == k or norm_acc_key(a.get("phone")) == k:
                 return a["key"]
-        return k
     act = get_active_account()
-    return act["key"] if act else "default"
+    return act["key"] if act else ""
 
 
 def get_acc_label(acc_key):
@@ -305,8 +312,8 @@ def load_sessions():
                     "connected": False,
                     "kicked": False,
                 })
-    if not active_acc_key and out:
-        active_acc_key = out[0]["key"]
+    if not any(a.get("key") == active_acc_key for a in out):
+        active_acc_key = out[0]["key"] if out else ""
     return out
 
 
@@ -389,7 +396,11 @@ def load_jobs():
                 max_num = int(jid_str)
             mode = "forward" if j.get("mode") == "forward" else "spam"
             j["mode"] = mode
-            j["acc_key"] = norm_acc_key(j.get("acc_key") or "") or default_key
+            acc_k = norm_acc_key(j.get("acc_key") or "") or default_key
+            if not acc_k:
+                continue
+            j["acc_key"] = acc_k
+            j["acc_label"] = get_acc_label(acc_k)
             j["targets"] = dedup_targets(j.get("targets") or [])
             texts = parse_multi_texts(j.get("texts") or j.get("payload") or "")
             j["texts"] = texts
@@ -518,13 +529,13 @@ def mark_account_kicked(acc_key, reason="اکانت از سشن سروش خار�
 
 
 def is_acc_ready(acc_key):
-    info = clients_by_acc.get(acc_key)
-    if not info or not info.get("ready") or info.get("client") is None:
+    if not acc_key:
         return False
-    for a in accounts:
-        if a.get("key") == acc_key and a.get("kicked"):
-            return False
-    return True
+    acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+    if not acc_obj or not acc_obj.get("session") or acc_obj.get("kicked"):
+        return False
+    info = clients_by_acc.get(acc_key)
+    return bool(info and info.get("ready") and info.get("client") is not None)
 
 
 def get_acc_client(acc_key):
@@ -544,6 +555,20 @@ async def reset_acc_client(acc_key):
     info = clients_by_acc.pop(acc_key, None)
     if info and info.get("client"):
         await disconnect_client_safe(info["client"])
+    auth_c = auth_clients_by_acc.pop(acc_key, None)
+    if auth_c:
+        await disconnect_client_safe(auth_c)
+    pending_auth_by_acc.pop(acc_key, None)
+
+
+async def purge_account_completely(acc_key):
+    await reset_acc_client(acc_key)
+    accounts[:] = [a for a in accounts if a.get("key") != acc_key]
+    groups_by_acc.pop(acc_key, None)
+    _atomic_write_json(GROUPS_CACHE_FILE, groups_by_acc)
+    jobs[:] = [j for j in jobs if j.get("acc_key") != acc_key]
+    save_jobs(force=True)
+    save_sessions()
 
 
 def run_async(coro, timeout=18):
@@ -600,7 +625,9 @@ async def connect_single_account(acc_obj, force_new=False):
         if not force_new and is_acc_ready(acc_key):
             return True
 
-        await reset_acc_client(acc_key)
+        old_info = clients_by_acc.pop(acc_key, None)
+        if old_info and old_info.get("client"):
+            await disconnect_client_safe(old_info["client"])
 
         for attempt in range(2):
             try:
@@ -642,7 +669,9 @@ async def connect_single_account(acc_obj, force_new=False):
                 if is_kicked_error(e):
                     mark_account_kicked(acc_key, str(e)[:80])
                     return False
-                await reset_acc_client(acc_key)
+                prev = clients_by_acc.pop(acc_key, None)
+                if prev and prev.get("client"):
+                    await disconnect_client_safe(prev["client"])
                 if attempt == 0:
                     await asyncio.sleep(0.8)
                     continue
@@ -674,6 +703,8 @@ async def ensure_accounts_connected(force_health=False):
 
 async def refresh_groups(acc_key="", force_alive=True, kind="all"):
     target_key = resolve_acc_key(acc_key)
+    if not target_key:
+        return []
     if force_alive and not is_acc_ready(target_key):
         acc_obj = next((a for a in accounts if a.get("key") == target_key), None)
         if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
@@ -693,10 +724,9 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
                 seen.add(did)
                 name = getattr(d, "name", None) or getattr(d, "title", None) or getattr(ent, "title", None) or getattr(ent, "first_name", None) or did
                 items.append({"id": did, "name": str(name), "kind": classify_dialog(d, ent)})
-            if items:
-                groups_by_acc[target_key] = items
-                _atomic_write_json(GROUPS_CACHE_FILE, groups_by_acc)
-                push_server_log("CHATS", f"دریافت {len(items)} چت برای {get_acc_label(target_key)}")
+            groups_by_acc[target_key] = items
+            _atomic_write_json(GROUPS_CACHE_FILE, groups_by_acc)
+            push_server_log("CHATS", f"دریافت {len(items)} چت برای {get_acc_label(target_key)}")
         except Exception as e:
             if is_kicked_error(e):
                 mark_account_kicked(target_key, str(e)[:80])
@@ -745,7 +775,7 @@ async def do_send_code(raw_phone):
         state["auth_msg"] = msg
         return {"ok": False, "msg": msg}
 
-    acc_key = norm_acc_key(phone) or f"acc_{len(accounts)+1}"
+    acc_key = norm_acc_key(phone) or f"acc_{int(time.time())}"
     active_acc_key = acc_key
     state["phone"] = phone
     state["kicked_out"] = False
@@ -804,6 +834,9 @@ async def do_verify_code(code):
         return {"ok": False, "msg": "کد تایید را وارد کنید."}
 
     acc_key = active_acc_key or norm_acc_key(state.get("phone"))
+    if not acc_key:
+        return {"ok": False, "msg": "ابتدا شماره تلفن را وارد و کد دریافت کنید."}
+
     pend = pending_auth_by_acc.get(acc_key) or {}
     phone = pend.get("phone") or normalize_phone(state.get("phone", ""))
     code_hash = pend.get("phone_code_hash") or ""
@@ -858,7 +891,9 @@ async def do_verify_code(code):
             sess = f"soroush_active:{phone}:{int(time.time())}"
 
         auth_clients_by_acc.pop(acc_key, None)
-        await reset_acc_client(acc_key)
+        old_c = clients_by_acc.pop(acc_key, None)
+        if old_c and old_c.get("client") and old_c.get("client") is not c:
+            await disconnect_client_safe(old_c["client"])
         clients_by_acc[acc_key] = {"client": c, "ready": True}
         pending_auth_by_acc.pop(acc_key, None)
 
@@ -970,16 +1005,19 @@ async def lookup_message_in_account(acc_key, link_raw):
 
 
 async def execute_job_step(job, raw_target, text_payload):
-    acc_key = job.get("acc_key") or resolve_acc_key("")
+    acc_key = job.get("acc_key") or ""
+    if not acc_key:
+        raise RuntimeError("اکانت تسک مشخص نیست")
     lock = get_send_lock(acc_key)
 
     async with lock:
         acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+        if not acc_obj or not acc_obj.get("session") or acc_obj.get("kicked"):
+            raise RuntimeError("اکانت تسک در دسترس نیست")
         c = get_acc_client(acc_key)
         if not is_acc_ready(acc_key) or c is None:
-            if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-                await connect_single_account(acc_obj)
-                c = get_acc_client(acc_key)
+            await connect_single_account(acc_obj)
+            c = get_acc_client(acc_key)
         if not is_acc_ready(acc_key) or c is None:
             raise RuntimeError("اتصال مجدد در حال انجام است")
 
@@ -1039,7 +1077,6 @@ async def execute_job_step(job, raw_target, text_payload):
 
 
 async def run_job_worker(job):
-    # همیشه دقیقاً delay_sec پس از پایان هر گام منتظر می‌مانیم تا هیچ‌وقت چند پیام انباشته یا هم‌زمان نشوند
     next_due = time.monotonic()
 
     while job in jobs:
@@ -1047,6 +1084,14 @@ async def run_job_worker(job):
             next_due = time.monotonic()
             await asyncio.sleep(0.1)
             continue
+
+        acc_key = job.get("acc_key") or ""
+        acc_exists = any(a.get("key") == acc_key and a.get("session") and not a.get("kicked") for a in accounts)
+        if not acc_exists:
+            job["running"] = False
+            job["heal_state"] = "paused"
+            save_jobs(force=True)
+            break
 
         delay_sec = parse_delay_seconds(job.get("delay_sec"), job.get("speed_ms"))
         job["delay_sec"] = delay_sec
@@ -1066,7 +1111,6 @@ async def run_job_worker(job):
             await asyncio.sleep(min(0.1, next_due - now_m))
             continue
 
-        acc_key = job.get("acc_key") or resolve_acc_key("")
         if not is_acc_ready(acc_key):
             acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
             if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
@@ -1096,7 +1140,6 @@ async def run_job_worker(job):
             job["t_idx"] = (idx + 1) % len(targets)
             job["last_error"] = ""
             job["heal_state"] = f"هر {delay_sec:g} ثانیه" + (f" | باقی‌مانده: {rem_c}" if max_c > 0 else "")
-            # زمان بعدی دقیقاً از همین لحظه پس از پایان ارسال محاسبه می‌شود
             next_due = time.monotonic() + delay_sec
 
             if max_c > 0 and ok_c >= max_c:
@@ -1220,14 +1263,16 @@ def api_switch_account():
     global active_acc_key
     key = norm_acc_key(request.args.get("key") or "")
     for a in accounts:
-        if a.get("key") == key:
+        if a.get("key") == key and a.get("session"):
             active_acc_key = key
             state["phone"] = a.get("phone", "")
             state["kicked_out"] = bool(a.get("kicked"))
             state["soroush_connected"] = is_acc_ready(key)
             state["auth_msg"] = f"اکانت فعال: {a.get('name') or a.get('phone')}"
-            push_server_log("ACC", f"تغییر اکانت به {a.get('name') or a.get('phone')}")
+            push_server_log("ACC", f"سوییچ به اکانت {a.get('name') or a.get('phone')}")
             save_sessions()
+            if not is_acc_ready(key) and not a.get("kicked"):
+                schedule_bg(connect_single_account(a))
             if not groups_by_acc.get(key):
                 schedule_bg(refresh_groups(key))
             return jsonify({"ok": True, "active_acc_key": active_acc_key, "groups": groups_by_acc.get(key, []), "event_seq": event_seq})
@@ -1237,22 +1282,51 @@ def api_switch_account():
 @app.route("/api/del_account")
 def api_del_account():
     global active_acc_key
+    raw_key = norm_acc_key(request.args.get("key") or "")
     idx = int(request.args.get("index", -1))
-    removed = accounts.pop(idx) if 0 <= idx < len(accounts) else None
-    if removed:
-        rkey = removed["key"]
-        schedule_bg(reset_acc_client(rkey))
-        auth_clients_by_acc.pop(rkey, None)
-        pending_auth_by_acc.pop(rkey, None)
-        groups_by_acc.pop(rkey, None)
-        _atomic_write_json(GROUPS_CACHE_FILE, groups_by_acc)
-        jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
-        save_jobs(force=True)
-        push_server_log("ACC", f"اکانت {removed.get('name') or rkey} حذف شد")
-    active_acc_key = accounts[0]["key"] if accounts else ""
-    save_sessions()
-    state["soroush_connected"] = is_acc_ready(active_acc_key) if active_acc_key else False
-    return jsonify({"ok": True, "active_acc_key": active_acc_key, "event_seq": event_seq})
+
+    target_acc = None
+    if raw_key:
+        target_acc = next((a for a in accounts if a.get("key") == raw_key), None)
+    if target_acc is None and 0 <= idx < len(accounts):
+        target_acc = accounts[idx]
+
+    if target_acc:
+        rkey = target_acc["key"]
+        rlabel = target_acc.get("name") or target_acc.get("phone") or rkey
+        res = run_async(purge_account_completely(rkey), timeout=10)
+        if isinstance(res, dict) and res.get("ok") is False:
+            accounts[:] = [a for a in accounts if a.get("key") != rkey]
+            groups_by_acc.pop(rkey, None)
+            _atomic_write_json(GROUPS_CACHE_FILE, groups_by_acc)
+            jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
+            save_jobs(force=True)
+            save_sessions()
+        push_server_log("ACC", f"اکانت {rlabel} به‌طور کامل حذف شد")
+
+    valid_accs = [a for a in accounts if a.get("session")]
+    if active_acc_key not in {a.get("key") for a in valid_accs}:
+        active_acc_key = valid_accs[0]["key"] if valid_accs else ""
+        save_sessions()
+
+    if active_acc_key:
+        cur = next((a for a in valid_accs if a.get("key") == active_acc_key), None)
+        state["phone"] = cur.get("phone", "") if cur else ""
+        state["soroush_connected"] = is_acc_ready(active_acc_key)
+        state["kicked_out"] = bool(cur.get("kicked")) if cur else False
+        state["auth_msg"] = f"اکانت فعال: {cur.get('name') or cur.get('phone')}" if cur else "آماده ورود شماره سروش"
+    else:
+        state["phone"] = ""
+        state["soroush_connected"] = False
+        state["kicked_out"] = False
+        state["auth_msg"] = "همه اکانت‌ها حذف شدند؛ شماره جدید وارد کنید."
+
+    return jsonify({
+        "ok": True,
+        "active_acc_key": active_acc_key,
+        "auth_msg": state["auth_msg"],
+        "event_seq": event_seq,
+    })
 
 
 @app.route("/api/groups")
@@ -1261,7 +1335,11 @@ def api_groups():
     kind = (request.args.get("kind") or "all").strip().lower()
     if kind not in ("all", "group", "private"):
         kind = "all"
-    schedule_bg(refresh_groups(acc_key, kind=kind))
+    if not acc_key:
+        return jsonify([])
+    res = run_async(refresh_groups(acc_key, force_alive=True, kind=kind), timeout=14)
+    if isinstance(res, list):
+        return jsonify(res)
     cached = groups_by_acc.get(acc_key, [])
     return jsonify([x for x in cached if kind == "all" or x.get("kind") == kind])
 
@@ -1291,12 +1369,14 @@ def api_fetch_msg():
 def api_add_job():
     global job_seq
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
+    if not acc_key:
+        return jsonify({"ok": False, "msg": "ابتدا یک اکانت متصل کنید."})
     if not is_acc_ready(acc_key):
         acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
         if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
             run_async(connect_single_account(acc_obj), timeout=12)
         if not is_acc_ready(acc_key):
-            return jsonify({"ok": False, "msg": "اکانت متصل نیست؛ کمی صبر کن و دوباره بزن."})
+            return jsonify({"ok": False, "msg": "اکانت انتخاب‌شده متصل نیست؛ کمی صبر کن و دوباره بزن."})
 
     mode = "forward" if (request.args.get("mode") or "spam").strip().lower() == "forward" else "spam"
 
@@ -1346,12 +1426,12 @@ def api_add_job():
         "last_error": "",
         "ok": 0,
         "fail": 0,
-        "logs": [f"[{now_str()}] start ({mode}) | {delay_sec:g}s | count={max_c or '∞'}"],
+        "logs": [f"[{now_str()}] start ({mode}) [{get_acc_label(acc_key)}] | {delay_sec:g}s | count={max_c or '∞'}"],
     }
     jobs.append(job)
     save_jobs(force=True)
-    push_server_log("JOB", f"تسک #{job['id']} ({mode}) هر {delay_sec:g}s | تعداد={max_c or '∞'}")
-    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی سرور شروع شد (هر {delay_sec:g} ثانیه)."})
+    push_server_log("JOB", f"تسک #{job['id']} ({mode}) روی {get_acc_label(acc_key)} | هر {delay_sec:g}s")
+    return jsonify({"ok": True, "msg": f"تسک #{job['id']} روی اکانت {get_acc_label(acc_key)} شروع شد."})
 
 
 @app.route("/api/job_ctrl")
@@ -1367,7 +1447,7 @@ def api_job_ctrl():
                     if max_c > 0 and ok_c >= max_c:
                         j["max_count"] = ok_c + max_c
                         j["remaining_count"] = max_c
-                    j_acc = j.get("acc_key") or resolve_acc_key("")
+                    j_acc = j.get("acc_key") or ""
                     if not is_acc_ready(j_acc):
                         acc_obj = next((a for a in accounts if a.get("key") == j_acc), None)
                         if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
@@ -1395,11 +1475,12 @@ def api_clear_logs():
 @app.route("/api/state")
 def api_state():
     sample_metrics()
+    valid_accs = [a for a in accounts if a.get("session")]
     cur_acc = get_active_account()
     cur_key = cur_acc["key"] if cur_acc else ""
     cur_ready = is_acc_ready(cur_key) if cur_key else False
     cur_kicked = bool(cur_acc.get("kicked")) if cur_acc else False
-    cur_groups = groups_by_acc.get(cur_key, [])
+    cur_groups = groups_by_acc.get(cur_key, []) if cur_key else []
 
     if cur_key and not cur_ready and not cur_kicked:
         schedule_bg(ensure_accounts_connected(force_health=False))
@@ -1415,7 +1496,7 @@ def api_state():
             "kicked": bool(a.get("kicked")),
             "active": a["key"] == cur_key,
         }
-        for a in accounts
+        for a in valid_accs
     ]
 
     jobs_out = []
@@ -1448,7 +1529,8 @@ def api_state():
 accounts[:] = load_sessions()
 g_cache = _read_json(GROUPS_CACHE_FILE, {})
 if isinstance(g_cache, dict):
-    groups_by_acc.update(g_cache)
+    valid_keys = {a["key"] for a in accounts}
+    groups_by_acc.update({k: v for k, v in g_cache.items() if k in valid_keys})
 jobs[:] = load_jobs()
 if psutil:
     try:
